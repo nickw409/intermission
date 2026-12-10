@@ -18,6 +18,11 @@ updates:
   - package-ecosystem: docker
     directory: /deploy/docker
     schedule: { interval: weekly }
+    # Node stays on an LTS line. Moving to the next LTS major is done by hand, together
+    # with node-version in the workflows and "engines" in web/package.json.
+    ignore:
+      - dependency-name: node
+        update-types: ["version-update:semver-major"]
   - package-ecosystem: docker-compose
     directory: /deploy
     schedule: { interval: weekly }
