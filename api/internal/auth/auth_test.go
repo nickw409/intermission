@@ -759,6 +759,10 @@ func TestLogsNeverContainSecrets(t *testing.T) {
 
 func TestRequireSessionMiddleware(t *testing.T) {
 	h := newHarness(t, app.SignupOpen)
+	// RequireSession checks expiry against the wall clock, so the session must be
+	// created at the real time, not at the harness's fixed start (it would expire
+	// 30 days after that date and this test would start failing).
+	h.clock.Set(time.Now())
 	token := h.mustSignup("alice", goodPass)
 	var gotID int64
 	var gotKey string
