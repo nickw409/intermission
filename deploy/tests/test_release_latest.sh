@@ -9,6 +9,7 @@
 #   - no qualifying commit in the window is an error
 #   - moves_forward: same or newer is fine, older or diverged is refused, an unknown running TAG
 #     fails closed, no TAG at all is fine
+#   - the .env.example placeholder TAG (0000000) counts as nothing deployed yet (first deploy)
 #   - release.sh with no SHA: never builds locally (fetch exit 2 stops it), refuses to go back,
 #     refuses when the running TAG is unknown, works with --no-rollback; with a SHA the local-build
 #     fallback still applies
@@ -162,7 +163,7 @@ mf "$(c 4)" "$(c 4 | cut -c1-7)"; [[ $? -eq 0 ]] && ok "same: forward" || bad "c
 mf "$(c 4)" ""; [[ $? -eq 0 ]] && ok "nothing running: forward" || bad "empty TAG refused"
 mf "$(c 2)" "$(c 4 | cut -c1-7)"; [[ $? -eq 1 ]] && ok "older: refused (1)" || bad "c2 over c4 not refused"
 mf "$(c 4)" "${side:0:7}"; [[ $? -eq 1 ]] && ok "other line of history: refused (1)" || bad "diverged not refused"
-mf "$(c 4)" "0000000"; [[ $? -eq 2 ]] && ok "unknown running TAG: fails closed (2)" || bad "unknown TAG not refused"
+mf "$(c 4)" "1234abc"; [[ $? -eq 2 ]] && ok "unknown running TAG: fails closed (2)" || bad "unknown TAG not refused"
 
 echo "== release.sh with no SHA"
 mkdir -p "$tmp/data"/{db,exports,posters,reports,artifacts}
@@ -197,8 +198,16 @@ rel "$(c 4 | cut -c1-7)"
 grep -q "is not newer than the running version" <<<"$out" && ok "reason logged" || bad "out: $out"
 runs 4 "${green[@]}"
 
-rel "0000000"
+rel "1234abc"
 [[ $rc -ne 0 && "$(called fetch)" -eq 0 ]] && ok "unknown running TAG: refused before fetching" || bad "rc=$rc log: $(tr '\n' '|' < "$tmp/log")"
+grep -q "is not a commit in this repository" <<<"$out" && ok "reason logged" || bad "out: $out"
+
+# The .env.example placeholder (TAG=0000000) means nothing is deployed yet: a first deploy needs
+# no hand-edited TAG. It goes ahead (fetches), and the log says why.
+rel "0000000"
+[[ "$(called fetch)" -eq 1 ]] && ok "placeholder TAG: first deploy goes ahead" || bad "rc=$rc log: $(tr '\n' '|' < "$tmp/log") out: $out"
+grep -q "nothing deployed yet" <<<"$out" && ok "placeholder logged as a first deploy" || bad "out: $out"
+grep -q "is not a commit in this repository" <<<"$out" && bad "placeholder refused as unknown: $out" || ok "placeholder not refused"
 
 echo "== release.sh with a SHA keeps the local-build fallback"
 rel "$(c 2 | cut -c1-7)" "$(c 3)" -- STUB_FETCH_RC=2

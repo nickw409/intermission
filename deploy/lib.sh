@@ -14,6 +14,10 @@ ENV_FILE="${RECS_ENV_FILE:-$DEPLOY_DIR/.env}"
 HISTORY_FILE="${RECS_HISTORY_FILE:-$DEPLOY_DIR/history}"
 COMPOSE_FILE="$DEPLOY_DIR/compose.yaml"
 IMAGES=(api model train web backup)
+# TAG in a fresh deploy/.env (copied from .env.example): no image set has been deployed yet.
+# release.sh treats it like an empty TAG and rewrites it on the first deploy.
+# shellcheck disable=SC2034  # read by release.sh, which sources this file
+TAG_PLACEHOLDER=0000000
 
 log() { printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >&2; }
 die() { log "ERROR: $*"; exit 1; }
