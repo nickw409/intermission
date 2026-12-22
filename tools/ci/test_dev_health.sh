@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Tests for tools/ci/dev-health.sh with a stub `gh`: the stub records every call and answers
-# `issue list` and `run list` from JSON fixtures, through the script's own jq filters (so those
+# Tests for tools/ci/dev-health.sh with a stub `gh`. The stub records every call, refuses calls
+# without the filter flags the script must pass (so dropping one fails a test), and answers
+# `issue list` and `run list` from JSON fixtures through the script's own jq filters (so those
 # are tested too). Needs jq.
 #
 #   tools/ci/test_dev_health.sh
@@ -21,6 +22,8 @@ cat >"$tmp/bin/gh" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
 echo "gh $*" >>"$LOG"
+all=" $* "
+need() { [[ $all == *" $1 "* ]] || { echo "stub gh: '$*' lacks '$1'" >&2; exit 9; }; }
 q=""; wf=""
 args=("$@")
 for ((i = 0; i < ${#args[@]}; i++)); do
@@ -30,10 +33,14 @@ for ((i = 0; i < ${#args[@]}; i++)); do
 	esac
 done
 case "$1 $2" in
-"issue list") jq -r "$q" <<<"${ISSUES:-[]}" ;;
+"issue list")
+	need "--label ci-broken"; need "--state open"
+	jq -r "$q" <<<"${ISSUES:-[]}" ;;
 "run list")
+	need "--branch dev"; need "--event push"; [[ -n $wf ]] || need "--workflow"
 	var="RUNS_${wf//./_}"
 	jq -r "$q" <<<"${!var:-[]}" ;;
+"issue create") echo "https://github.com/o/r/issues/77" ;;
 *) ;;
 esac
 STUB
@@ -43,70 +50,106 @@ fails=0
 ok() { echo "  ok: $*"; }
 bad() { echo "  FAIL: $*" >&2; fails=$((fails + 1)); }
 
-# run CONCLUSION [VAR=VALUE...]: run the script with the stub; its gh calls end up in $tmp/log.
+# run [VAR=VALUE...]: run the script with the stub (EVENT defaults to schedule); its gh calls end
+# up in $tmp/log. A non-zero exit is a failure unless WANT_FAIL=1.
 run() {
-	local conclusion=$1
-	shift
 	: >"$tmp/log"
-	env PATH="$tmp/bin:$PATH" LOG="$tmp/log" WORKFLOW=ci CONCLUSION="$conclusion" \
-		RUN_URL=https://example.invalid/run/1 SHA=abc1234 "$@" "$here/dev-health.sh" >"$tmp/out" 2>&1
+	local rc=0
+	env PATH="$tmp/bin:$PATH" LOG="$tmp/log" EVENT=schedule "$@" "$here/dev-health.sh" >"$tmp/out" 2>&1 || rc=$?
+	if ((rc != 0)); then bad "script exited $rc: $(cat "$tmp/out")"; fi
+	return 0
 }
 calls() { cat "$tmp/log"; }
+wrote() { grep -Eq "^gh (issue (create|comment|close|lock)|label create)" <<<"$(calls)"; }
 
-green='{"status":"completed","conclusion":"success"}'
-red='{"status":"completed","conclusion":"failure"}'
-cancelled='{"status":"completed","conclusion":"cancelled"}'
-running='{"status":"in_progress","conclusion":""}'
+# run_json CONCLUSION URL SHA [STATUS]
+run_json() { printf '{"status":"%s","conclusion":"%s","url":"%s","headSha":"%s"}' "${4:-completed}" "$1" "$2" "$3"; }
+ci_green="$(run_json success https://x/ci/2 bbb)"
+ci_red="$(run_json failure https://x/ci/2 bbb)"
+ci_red_old="$(run_json failure https://x/ci/1 aaa)"
+rel_green="$(run_json success https://x/rel/2 bbb)"
+rel_red="$(run_json failure https://x/rel/2 bbb)"
+cancelled="$(run_json cancelled https://x/ci/3 ccc)"
+skipped="$(run_json skipped https://x/ci/3 ccc)"
+running="$(run_json "" https://x/ci/3 ccc in_progress)"
+neutral="$(run_json neutral https://x/ci/3 ccc)"
+open42='[{"number":42},{"number":41}]'
 
-echo "== failure with no open issue: label ensured, issue opened"
-run failure && ok "exit 0" || bad "exit non-zero: $(cat "$tmp/out")"
+echo "== red, no open issue: label ensured, issue opened and locked"
+run RUNS_ci_yml="[$ci_red]" RUNS_release_yml="[$rel_green]"
 grep -q '^gh label create ci-broken' <<<"$(calls)" && ok "label ensured" || bad "no label create: $(calls)"
 grep -q '^gh issue create --label ci-broken' <<<"$(calls)" && ok "issue created" || bad "no issue create: $(calls)"
-grep -q 'abc1234' <<<"$(calls)" && grep -q 'example.invalid/run/1' <<<"$(calls)" &&
-	ok "body names the commit and the run" || bad "body: $(calls)"
-
-echo "== failure with an open issue: comment, no second issue"
-run failure ISSUES='[{"number":42}]'
-grep -q '^gh issue comment 42 ' <<<"$(calls)" && ok "commented on #42" || bad "no comment: $(calls)"
-grep -q 'issue create' <<<"$(calls)" && bad "created a second issue" || ok "no second issue"
+grep -q '^gh issue lock 77$' <<<"$(calls)" && ok "new issue locked" || bad "not locked: $(calls)"
+grep -q 'https://x/ci/2' <<<"$(calls)" && grep -q 'bbb' <<<"$(calls)" && ok "body names the run and commit" || bad "body: $(calls)"
+grep -q 'https://x/rel/2' <<<"$(calls)" && bad "body lists the green release run" || ok "only red runs listed"
 
 echo "== timed_out and startup_failure count as red"
 for c in timed_out startup_failure; do
-	run "$c"
+	run RUNS_ci_yml="[$(run_json "$c" https://x/ci/2 bbb)]" RUNS_release_yml="[$rel_green]"
 	grep -q 'issue create' <<<"$(calls)" && ok "$c opens an issue" || bad "$c: $(calls)"
 done
 
-echo "== success, no open issue: nothing written"
-run success RUNS_ci_yml="[$green]" RUNS_release_yml="[$green]"
-grep -Eq 'issue (create|comment|close)' <<<"$(calls)" && bad "wrote something: $(calls)" || ok "nothing written"
+echo "== a dropped failure event is recovered: a success event still finds the other workflow red"
+run EVENT=workflow_run CONCLUSION=success RUN_URL=https://x/ci/2 RUNS_ci_yml="[$ci_green]" RUNS_release_yml="[$rel_red]"
+grep -q 'issue create' <<<"$(calls)" && ok "issue opened from a success event" || bad "not opened: $(calls)"
 
-echo "== success, open issue, every workflow green: closed"
-run success ISSUES='[{"number":42}]' RUNS_ci_yml="[$green]" RUNS_release_yml="[$green]"
+echo "== red, issue open: the failing run's own event comments; other events do not"
+run EVENT=workflow_run CONCLUSION=failure RUN_URL=https://x/ci/2 ISSUES="$open42" RUNS_ci_yml="[$ci_red]" RUNS_release_yml="[$rel_green]"
+grep -q '^gh issue comment 42 ' <<<"$(calls)" && ok "commented on #42 (the first open issue)" || bad "no comment: $(calls)"
+grep -q 'issue create' <<<"$(calls)" && bad "created a second issue" || ok "no second issue"
+run ISSUES="$open42" RUNS_ci_yml="[$ci_red]" RUNS_release_yml="[$rel_green]"
+wrote && bad "the hourly run wrote: $(calls)" || ok "hourly run: no comment"
+run EVENT=workflow_run CONCLUSION=success RUN_URL=https://x/rel/2 ISSUES="$open42" RUNS_ci_yml="[$ci_red]" RUNS_release_yml="[$rel_green]"
+wrote && bad "a success event commented: $(calls)" || ok "success event: no comment"
+run EVENT=workflow_run CONCLUSION=failure RUN_URL=https://x/ci/1 ISSUES="$open42" RUNS_ci_yml="[$ci_green,$ci_red_old]" RUNS_release_yml="[$rel_red]"
+wrote && bad "a superseded failure commented: $(calls)" || ok "superseded failure event: no comment"
+
+echo "== a late failure from an older commit does not count"
+run EVENT=workflow_run CONCLUSION=failure RUN_URL=https://x/ci/1 RUNS_ci_yml="[$ci_green,$ci_red_old]" RUNS_release_yml="[$rel_green]"
+wrote && bad "acted on a superseded failure: $(calls)" || ok "no issue for a superseded failure"
+run EVENT=workflow_run CONCLUSION=failure RUN_URL=https://x/ci/1 ISSUES="$open42" RUNS_ci_yml="[$ci_green,$ci_red_old]" RUNS_release_yml="[$rel_green]"
+grep -q '^gh issue close 42 ' <<<"$(calls)" && ok "and an open issue closes" || bad "not closed: $(calls)"
+
+echo "== green, issue open: closed; green, no issue: nothing"
+run ISSUES="$open42" RUNS_ci_yml="[$ci_green]" RUNS_release_yml="[$rel_green]"
 grep -q '^gh issue close 42 ' <<<"$(calls)" && ok "closed #42" || bad "not closed: $(calls)"
+run RUNS_ci_yml="[$ci_green]" RUNS_release_yml="[$rel_green]"
+wrote && bad "wrote while green with no issue: $(calls)" || ok "nothing written"
 
-echo "== success, open issue, the other workflow still red: stays open"
-run success ISSUES='[{"number":42}]' RUNS_ci_yml="[$green]" RUNS_release_yml="[$red,$green]"
-grep -q 'issue close' <<<"$(calls)" && bad "closed while release is red" || ok "stays open"
+echo "== cancelled, skipped and running runs are passed over"
+run ISSUES="$open42" RUNS_ci_yml="[$cancelled,$skipped,$running,$ci_green]" RUNS_release_yml="[$rel_green]"
+grep -q '^gh issue close 42 ' <<<"$(calls)" && ok "judged by the newest finished run" || bad "not closed: $(calls)"
+run RUNS_ci_yml="[$cancelled,$ci_red]" RUNS_release_yml="[$rel_green]"
+grep -q 'issue create' <<<"$(calls)" && ok "a red run behind a cancelled one still counts" || bad "missed: $(calls)"
 
-echo "== cancelled and in-progress runs are skipped when judging the latest run"
-run success ISSUES='[{"number":42}]' RUNS_ci_yml="[$cancelled,$running,$green]" RUNS_release_yml="[$green]"
-grep -q '^gh issue close 42 ' <<<"$(calls)" && ok "superseded runs ignored" || bad "not closed: $(calls)"
-run success ISSUES='[{"number":42}]' RUNS_ci_yml="[$cancelled,$red,$green]" RUNS_release_yml="[$green]"
-grep -q 'issue close' <<<"$(calls)" && bad "closed although the latest real ci run failed" || ok "latest real run counts"
-
-echo "== success, open issue, no finished runs at all: stays open"
-run success ISSUES='[{"number":42}]'
-grep -q 'issue close' <<<"$(calls)" && bad "closed with no runs" || ok "stays open"
-
-echo "== cancelled: nothing at all"
-run cancelled ISSUES='[{"number":42}]'
-grep -Eq 'issue (create|comment|close)|label create' <<<"$(calls)" && bad "acted on cancelled: $(calls)" || ok "no action"
+echo "== nothing conclusive: the issue is left as it is"
+for fixture in "[$running]" "[]" "[$neutral]" "[$(run_json action_required https://x/ci/3 ccc)]"; do
+	run ISSUES="$open42" RUNS_ci_yml="$fixture" RUNS_release_yml="[$rel_green]"
+	wrote && bad "wrote for ci=$fixture: $(calls)" || ok "left open for ci=${fixture:0:40}"
+	run RUNS_ci_yml="$fixture" RUNS_release_yml="[$rel_green]"
+	wrote && bad "opened for ci=$fixture: $(calls)" || ok "none opened for ci=${fixture:0:40}"
+done
 
 echo "== missing input: refused"
-if env PATH="$tmp/bin:$PATH" LOG="$tmp/log" CONCLUSION=failure "$here/dev-health.sh" >/dev/null 2>&1; then
-	bad "ran without WORKFLOW/RUN_URL/SHA"
+for env_args in "EVENT=" "EVENT=workflow_run RUN_URL=https://x/ci/2" "EVENT=workflow_run CONCLUSION=failure"; do
+	# shellcheck disable=SC2086 # split on purpose: VAR=VALUE words
+	if env PATH="$tmp/bin:$PATH" LOG="$tmp/log" $env_args "$here/dev-health.sh" >/dev/null 2>&1; then
+		bad "ran with: $env_args"
+	else
+		ok "refused: $env_args"
+	fi
+done
+
+echo "== a failing gh stops the script"
+cat >"$tmp/bin/gh-fail" <<'EOF'
+#!/usr/bin/env bash
+exit 1
+EOF
+mkdir "$tmp/failbin" && cp "$tmp/bin/gh-fail" "$tmp/failbin/gh" && chmod +x "$tmp/failbin/gh"
+if env PATH="$tmp/failbin:$PATH" EVENT=schedule "$here/dev-health.sh" >/dev/null 2>&1; then
+	bad "exit 0 with a failing gh"
 else
-	ok "refused"
+	ok "exit non-zero"
 fi
 
 echo
