@@ -90,6 +90,8 @@ jobs:
           promtool check rules /deploy/alerts/intermission.yml
           promtool check config /deploy/monitoring/prometheus.yml
           promtool test rules /deploy/tests/alerts.test.yml
+      - name: Alertmanager config is valid and routes each alert where it should
+        run: deploy/tests/check_alertmanager.sh
 
   images:
     name: images (build, non-root/no-shell, edge)

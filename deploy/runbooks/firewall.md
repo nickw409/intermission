@@ -10,6 +10,7 @@ segment, so the host limits itself. Security audit item SA5-5.
 | From → to | Allowed | Dropped |
 |---|---|---|
 | recs-api (the `egress` bridge) → internet | TCP 443 (TMDB) and DNS (port 53), public addresses only | everything else |
+| Alertmanager (the `alerts` bridge) → internet | TCP 443 (ntfy.sh, Healthchecks.io) and DNS (port 53), public addresses only | everything else |
 | any other container (Caddy, Grafana, Prometheus, ...) → outside Docker | nothing | everything |
 | any container → LAN, tailnet | nothing, DNS included | everything |
 | any container → the host itself | replies only | every new connection (sshd, tailscaled, ...) |
@@ -23,8 +24,8 @@ tailnet, `169.254/16`, `fc00::/7`, `fe80::/10`, and the NAT64, 6to4 and IPv4-map
 those), plus every subnet in any of the host's routing tables that is not Docker's (this catches
 a LAN with public IPv6 addresses, and Tailscale subnet routes), plus `RECS_FW_EXTRA_BLOCK`.
 
-recs-api resolves names through public resolvers (Quad9; `dns:` in `deploy/compose.yaml`), so
-no container ever needs the LAN's DNS server or Tailscale MagicDNS.
+recs-api and Alertmanager resolve names through public resolvers (Quad9; `dns:` in
+`deploy/compose.yaml`), so no container ever needs the LAN's DNS server or Tailscale MagicDNS.
 
 Every drop is counted. All of them except multicast are logged to the kernel log (at most 6 lines
 a minute per kind; addresses and ports only). The rules sit in their own nftables table,
@@ -95,17 +96,22 @@ is loaded.
    # Only if tailscaled was started with --port:
    # RECS_FW_TAILSCALE_PORT=41641
    ```
-4. Name recs-api's egress bridge. Add to `deploy/.env`:
+4. Name the two bridges that may leave the host, recs-api's and Alertmanager's. Add to
+   `deploy/.env`:
    ```bash
    RECS_EGRESS_BRIDGE=br-intm-egress
+   RECS_ALERT_BRIDGE=br-intm-alerts
    ```
+   (`RECS_FW_EGRESS_BRIDGE` and `RECS_FW_ALERT_BRIDGE` in the firewall's settings default to
+   these names.)
    and deploy a commit that has the firewall change: it reaches `main` with a `dev` → `main`
    promotion. Pull `main` on the host (the compose file comes from the checkout), then run
    `deploy/release.sh` as the deploy user, not with `sudo` (`deploy.md`). Compose recreates the
    `egress` network under the new name. Check: `ip -br link show br-intm-egress`.
    A rollback to a commit from before the firewall (whose compose file does not name the bridge)
    puts recs-api back on a `br-<id>` bridge, which has no way out: posters and movie details stop
-   until you roll forward again. `apply` warns while `br-intm-egress` is missing.
+   until you roll forward again. `apply` warns while `br-intm-egress` is missing, and while
+   `br-intm-alerts` is (it exists only while the `monitoring` profile runs).
 5. Install a root-owned copy of the script, the units and the Docker drop-in, and turn it on:
    ```bash
    sudo install -o root -g root -m 0755 deploy/firewall.sh /usr/local/sbin/intermission-firewall
@@ -171,7 +177,11 @@ sudo journalctl -k | grep intermission-fw                         # what was dro
 ```
 
 - `container_to_lan`, `container_egress`, `container_to_host`: a container tried something the
-  stack never does. Treat it as a possible compromise (`take-offline.md`).
+  stack never does. Treat it as a possible compromise (`take-offline.md`). One harmless cause
+  first: `container_egress` drops to public addresses on port 443, from the alerts bridge's
+  subnet (`docker network inspect intermission_alerts`), while the bridge is not named
+  `br-intm-alerts` (`RECS_ALERT_BRIDGE` missing from `deploy/.env`, or the network not yet
+  recreated): that is Alertmanager failing to deliver alerts (`monitoring.md`).
 - `lan_to_container`: something on the LAN or tailnet tried to reach a container directly.
 - `host_to_lan`: usually a new service on the host that wants the LAN; find out what before
   allowing it.

@@ -3,7 +3,8 @@
 #   docker compose -f deploy/compose.yaml up -d                       # caddy, api, model
 #   docker compose -f deploy/compose.yaml run --rm train retrain      # profile "jobs"
 #   docker compose -f deploy/compose.yaml run --rm backup             # profile "jobs"
-#   docker compose -f deploy/compose.yaml --profile monitoring up -d  # Prometheus + Grafana
+#   docker compose -f deploy/compose.yaml --profile monitoring up -d  # Prometheus + alerts
+#   ... --profile monitoring --profile dashboards up -d                # + Grafana
 #
 # Settings come from deploy/.env (gitignored; copy deploy/.env.example). TAG selects the image
 # set (short git SHA) and is written by deploy/release.sh.
@@ -14,7 +15,7 @@
 #
 # UIDs/GIDs (fixed; deploy/init-data.sh creates the host directories with matching owners):
 #   10000 recs group (model socket)   10001 recs-api / recs-backup   10002 recs-model
-#   10003 recs-train                  10004 caddy
+#   10003 recs-train                  10004 caddy                      10005 alertmanager
 
 name: intermission
 
@@ -183,21 +184,58 @@ services:
       - --storage.tsdb.path=/prometheus
       - --storage.tsdb.retention.time=30d
       - --web.listen-address=0.0.0.0:9090
+      # Alerts carry links built from it (generatorURL), and Alertmanager forwards them to
+      # ntfy.sh: a compose name, never the host's (check_compose.py).
+      - --web.external-url=http://prometheus:9090
     ports:
       - "127.0.0.1:9090:9090"
     volumes:
       - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - ./alerts:/etc/prometheus/alerts:ro
       - prometheus-data:/prometheus
-    # backend: scrape recs-api. metrics (internal): node-exporter and Grafana.
+    # backend: scrape recs-api. metrics (internal): node-exporter, Alertmanager and Grafana.
     # monitoring: plain bridge, only so the loopback port can be published.
     networks: [backend, metrics, monitoring]
     mem_limit: 1g
     pids_limit: 256
 
-  grafana:
+  # Delivers the alerts Prometheus fires: ntfy.sh push to the owner's phone, and the Watchdog
+  # heartbeat to Healthchecks.io (deploy/monitoring/alertmanager.yml; runbook monitoring.md,
+  # "Alert delivery"). The two URLs are secrets, one file each in data/ops/alerting/
+  # (deploy/init-data.sh), mounted read-only; only group 10005 (this container) may read them.
+  # Its own UID/GID for that reason: node-exporter and Prometheus run as 65532, and
+  # node-exporter mounts the whole data directory.
+  alertmanager:
     <<: *hardening
     profiles: [monitoring]
+    image: prom/alertmanager:v0.35.1-distroless@sha256:7c19e38c427d0106cb556435547e2802bec1188b0193efadbf20424358f46b3c
+    user: "10005:10005"
+    command:
+      - --config.file=/etc/alertmanager/alertmanager.yml
+      - --storage.path=/alertmanager
+      - --web.listen-address=0.0.0.0:9093
+      - --cluster.listen-address= # a single instance: no gossip port
+      # Sent to ntfy.sh in every payload: a compose name, never the host's (check_compose.py).
+      - --web.external-url=http://alertmanager:9093
+    ports:
+      - "127.0.0.1:9093:9093"
+    volumes:
+      - ./monitoring/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - ${RECS_DATA_DIR:-../data}/ops/alerting:/etc/alertmanager/secrets:ro
+      - alertmanager-data:/alertmanager
+    # Public resolvers, like recs-api: the host firewall keeps containers off the LAN's.
+    dns: [9.9.9.9, 149.112.112.112]
+    # metrics (internal): Prometheus sends alerts here. alerts: the way out, and the loopback
+    # port. Never backend or egress, so recs-api cannot reach this API to silence alerts.
+    networks: [metrics, alerts]
+    mem_limit: 128m
+    pids_limit: 64
+
+  # Dashboards only: alerting works without it. Its own profile keeps it off a small host
+  # unless asked for.
+  grafana:
+    <<: *hardening
+    profiles: [dashboards]
     image: grafana/grafana:13.4.0-distroless@sha256:c8375d4bd9cdcf5c1fb69c501ed108a775df732778a7e1926f8570ab2b64b88c
     user: "472:472"
     environment:
@@ -245,6 +283,7 @@ volumes:
   # Shared by api and model only. Directory 0750 recs-model:recs; socket 0660.
   model-socket:
   prometheus-data:
+  alertmanager-data:
   grafana-data:
 
 networks:
@@ -257,7 +296,13 @@ networks:
   egress:
     driver_opts:
       com.docker.network.bridge.name: ${RECS_EGRESS_BRIDGE:-}
-  # Monitoring traffic (Prometheus <-> node-exporter, Grafana -> Prometheus).
+  # Alertmanager's way out (ntfy.sh, Healthchecks.io: HTTPS only). Like egress, deploy/.env names
+  # its bridge on the production host (RECS_ALERT_BRIDGE=br-intm-alerts), and the host firewall
+  # lets this bridge out too (RECS_FW_ALERT_BRIDGE).
+  alerts:
+    driver_opts:
+      com.docker.network.bridge.name: ${RECS_ALERT_BRIDGE:-}
+  # Monitoring traffic (Prometheus <-> node-exporter and Alertmanager, Grafana -> Prometheus).
   metrics:
     internal: true
   # Plain bridge used only to publish Prometheus' and Grafana's loopback ports, which Docker

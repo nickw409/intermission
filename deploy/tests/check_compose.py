@@ -28,8 +28,9 @@ ENV_EXAMPLE = os.path.join(DEPLOY, ".env.example")
 
 VARIANTS = {
     "default": ([], []),
-    "all-profiles": ([], ["jobs", "monitoring", "check"]),
-    "dev": (["compose.dev.yaml"], ["jobs", "monitoring", "check"]),
+    "all-profiles": ([], ["jobs", "monitoring", "dashboards", "check"]),
+    "monitoring": ([], ["monitoring"]),
+    "dev": (["compose.dev.yaml"], ["jobs", "monitoring", "dashboards", "check"]),
     "drill": (["compose.drill.yaml"], ["jobs"]),
 }
 
@@ -46,6 +47,8 @@ READ_ONLY_MOUNTS = {
     ("node-exporter", "/host"),
     ("node-exporter", "/host/data"),
     ("node-exporter", "/textfile"),
+    ("alertmanager", "/etc/alertmanager/alertmanager.yml"),
+    ("alertmanager", "/etc/alertmanager/secrets"),
 }
 
 errors = []
@@ -183,17 +186,68 @@ def check_egress(variant, cfg):
     if "api" in services and on_egress != ["api"]:
         fail(variant, f"services on egress are {on_egress}, want only api")
     if "api" in services:
-        dns = services["api"].get("dns") or []
-        if not dns:
-            fail(variant, "api: no dns servers set (it would use the host's LAN resolvers)")
-        for a in dns:
-            try:
-                ip = ipaddress.ip_address(a)
-            except ValueError:
-                fail(variant, f"api: dns {a!r} is not an IP address")
-                continue
-            if not ip.is_global:
-                fail(variant, f"api: dns {a} is not a public address")
+        public_dns(variant, "api", services["api"])
+
+
+def public_dns(variant, name, svc):
+    """A container that leaves the host resolves names through public resolvers, never the
+    LAN's: the host firewall drops container traffic to the LAN, DNS included."""
+    dns = svc.get("dns") or []
+    if not dns:
+        fail(variant, f"{name}: no dns servers set (it would use the host's LAN resolvers)")
+    for a in dns:
+        try:
+            ip = ipaddress.ip_address(a)
+        except ValueError:
+            fail(variant, f"{name}: dns {a!r} is not an IP address")
+            continue
+        if not ip.is_global:
+            fail(variant, f"{name}: dns {a} is not a public address")
+
+
+def check_alerting(variant, cfg):
+    """Alertmanager is the only service on `alerts`, its own way out (ntfy.sh, Healthchecks.io),
+    which the host firewall lets out like recs-api's egress. It reaches nothing else: Prometheus
+    talks to it over the internal metrics network, and it never joins backend, egress or
+    frontend, so a compromised recs-api or Caddy cannot reach its API to silence alerts.
+    Clustering (gossip on 9094) is off."""
+    services, networks = cfg["services"], cfg.get("networks") or {}
+    on_alerts = sorted(n for n, s in services.items() if "alerts" in (s.get("networks") or {}))
+    am = services.get("alertmanager")
+    if not am:
+        if on_alerts:
+            fail(variant, f"services on alerts are {on_alerts} without alertmanager")
+        return
+    if on_alerts != ["alertmanager"]:
+        fail(variant, f"services on alerts are {on_alerts}, want only alertmanager")
+    nets = set(am.get("networks") or {})
+    if nets != {"metrics", "alerts"}:
+        fail(variant, f"alertmanager networks are {sorted(nets)}, want alerts and metrics")
+    if (networks.get("alerts") or {}).get("internal"):
+        fail(variant, "network alerts is internal: alerts could not leave the host")
+    prom = services.get("prometheus") or {}
+    if "metrics" not in (prom.get("networks") or {}):
+        fail(variant, "prometheus is not on the metrics network (cannot reach alertmanager)")
+    cmd = am.get("command") or []
+    if "--cluster.listen-address=" not in cmd:
+        fail(variant, "alertmanager: clustering not disabled (--cluster.listen-address=)")
+    public_dns(variant, "alertmanager", am)
+    # Only Alertmanager may read the alert URLs in data/ops/alerting (group 10005): no other
+    # service runs with that UID or GID.
+    if str(am.get("user")) != "10005:10005":
+        fail(variant, f"alertmanager: user {am.get('user')!r}, want '10005:10005'")
+    for name, svc in services.items():
+        if name != "alertmanager" and "10005" in str(svc.get("user") or "").split(":"):
+            fail(variant, f"{name}: runs as {svc.get('user')!r}, which can read the alert URLs")
+    # Alert payloads (externalURL, generatorURL) go to ntfy.sh: they name compose services,
+    # never the host, so no host or tailnet name leaves with them.
+    for name, flag in (("alertmanager", "--web.external-url=http://alertmanager:9093"),
+                       ("prometheus", "--web.external-url=http://prometheus:9090")):
+        if name in services and flag not in (services[name].get("command") or []):
+            fail(variant, f"{name}: command lacks {flag}")
+    for name, svc in services.items():
+        if name in ("alertmanager", "prometheus") and svc.get("hostname"):
+            fail(variant, f"{name}: sets hostname {svc['hostname']!r} (it would reach ntfy.sh)")
 
 
 def check_monitoring_networks(variant, cfg):
@@ -232,8 +286,15 @@ def main():
                 fail(variant, f"published ports are {ports}, want only caddy 127.0.0.1:8080->8080")
             if set(services) != {"caddy", "api", "model"}:
                 fail(variant, f"default services are {sorted(services)}, want caddy, api, model")
+        if variant == "monitoring":
+            # Alerting runs with `--profile monitoring`; Grafana (dashboards only, ~100 MB on a
+            # 4 GB host) needs its own profile.
+            want = {"caddy", "api", "model", "prometheus", "node-exporter", "alertmanager"}
+            if set(services) != want:
+                fail(variant, f"services are {sorted(services)}, want {sorted(want)}")
         check_monitoring_networks(variant, cfg)
         check_egress(variant, cfg)
+        check_alerting(variant, cfg)
         configs[variant] = cfg
         print(f"checked {variant}: {len(services)} services: {', '.join(sorted(services))}")
 

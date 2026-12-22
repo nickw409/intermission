@@ -1,0 +1,93 @@
+# Alertmanager for the `monitoring` compose profile: turns the alerts Prometheus fires
+# (deploy/alerts/intermission.yml) into phone notifications, and proves it is alive.
+#
+#   ntfy.sh            every alert except Watchdog, as a push notification. Priority by severity:
+#                      page = 5 (urgent), warn = 3, info = 2. Resolved alerts are sent too.
+#   Healthchecks.io    the always-firing Watchdog alert, every minute or two. If the pings stop (the host,
+#                      Docker, Prometheus or Alertmanager is down, or the network is), Healthchecks
+#                      notifies the owner: the one failure this host cannot report itself.
+#
+# Neither URL is in this file. Each is a secret kept in its own file under
+# data/ops/alerting/ (deploy/runbooks/monitoring.md, "Alert delivery"): anyone with the ntfy
+# URL can read and fake the alerts, and anyone with the ping URL can fake the heartbeat.
+# A missing file only fails that receiver's sends (logged, the URL redacted); Alertmanager
+# still starts, and it reads the files on every send, so a change needs no restart.
+#
+# The rendered message carries the alert name, its summary and the runbook path. ntfy.sh (and
+# Healthchecks.io, as the ping body) also receive Alertmanager's whole JSON payload: labels,
+# annotations, and the externalURL / generatorURL links. Those are pinned to compose service
+# names (--web.external-url in deploy/compose.yaml, enforced by check_compose.py), so no host
+# or tailnet name leaves the host; the rules' labels and summaries hold none either. ntfy formats Alertmanager's JSON itself
+# (X-Template: yes, Go templates over the webhook payload): https://docs.ntfy.sh/publish/#message-templating
+#
+# Checked in CI by deploy/tests/check_alertmanager.sh: the config is valid and each kind of
+# alert reaches the receiver it should.
+
+route:
+  receiver: ntfy-warn
+  group_by: [alertname]
+  group_wait: 30s       # collect alerts that fire together into one notification
+  group_interval: 5m    # changes to an open group (a new task failing, one resolving)
+  repeat_interval: 12h  # reminder while something stays broken
+  routes:
+    - matchers: ['alertname="Watchdog"']
+      receiver: healthchecks
+      group_wait: 0s
+      group_interval: 1m
+      repeat_interval: 1m
+    - matchers: ['severity="page"']
+      receiver: ntfy-page
+      repeat_interval: 2h
+    - matchers: ['severity="info"']
+      receiver: ntfy-info
+      repeat_interval: 3d   # below Alertmanager's 5-day notification-log retention
+
+# Mostly a safeguard: while recs-api is unreachable its counters are not scraped, so the
+# error-rate and latency alerts rarely fire alongside SiteDown, but if one does it adds nothing.
+inhibit_rules:
+  - source_matchers: ['alertname="SiteDown"']
+    target_matchers: ['alertname=~"High5xxRate|RecommendP99High"']
+
+# The three ntfy receivers differ only in X-Priority and X-Tags.
+receivers:
+  - name: ntfy-page
+    webhook_configs:
+      - url_file: /etc/alertmanager/secrets/ntfy_url
+        send_resolved: true
+        max_alerts: 10 # keeps one message well under ntfy's 4 KiB limit
+        http_config:
+          http_headers:
+            X-Template: { values: ["yes"] }
+            X-Title: { values: ['Intermission {{.status}}: {{.commonLabels.alertname}}'] }
+            X-Message: { values: ['{{range .alerts}}{{if eq .status "resolved"}}Resolved: {{end}}{{.annotations.summary}}{{if .annotations.runbook}} (runbook: {{.annotations.runbook}}){{end}}{{"\n"}}{{end}}'] }
+            X-Priority: { values: ["5"] }
+            X-Tags: { values: ["rotating_light"] }
+  - name: ntfy-warn
+    webhook_configs:
+      - url_file: /etc/alertmanager/secrets/ntfy_url
+        send_resolved: true
+        max_alerts: 10 # keeps one message well under ntfy's 4 KiB limit
+        http_config:
+          http_headers:
+            X-Template: { values: ["yes"] }
+            X-Title: { values: ['Intermission {{.status}}: {{.commonLabels.alertname}}'] }
+            X-Message: { values: ['{{range .alerts}}{{if eq .status "resolved"}}Resolved: {{end}}{{.annotations.summary}}{{if .annotations.runbook}} (runbook: {{.annotations.runbook}}){{end}}{{"\n"}}{{end}}'] }
+            X-Priority: { values: ["3"] }
+            X-Tags: { values: ["warning"] }
+  - name: ntfy-info
+    webhook_configs:
+      - url_file: /etc/alertmanager/secrets/ntfy_url
+        send_resolved: true
+        max_alerts: 10 # keeps one message well under ntfy's 4 KiB limit
+        http_config:
+          http_headers:
+            X-Template: { values: ["yes"] }
+            X-Title: { values: ['Intermission {{.status}}: {{.commonLabels.alertname}}'] }
+            X-Message: { values: ['{{range .alerts}}{{if eq .status "resolved"}}Resolved: {{end}}{{.annotations.summary}}{{if .annotations.runbook}} (runbook: {{.annotations.runbook}}){{end}}{{"\n"}}{{end}}'] }
+            X-Priority: { values: ["2"] }
+            X-Tags: { values: ["information_source"] }
+  - name: healthchecks
+    webhook_configs:
+      - url_file: /etc/alertmanager/secrets/healthchecks_url
+        send_resolved: false
+        max_alerts: 1
