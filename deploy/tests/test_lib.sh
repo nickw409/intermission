@@ -6,6 +6,8 @@
 #   - one shared lock serialises release/backup/nightly/restore-drill; nested calls pass
 #   - training_changed: which commit pairs recommend a retrain
 #   - check_artifact: exit codes, the old-image skip and fail-closed start errors (compose stubbed)
+#   - run_as_deploy_user: re-runs the command as the deploy user only when Docker refuses with
+#     "permission denied" and that user exists and is not the caller (docker and sudo stubbed)
 #
 #   deploy/tests/test_lib.sh
 # ok/bad always succeed, so `cond && ok || bad` is a safe if-then-else; snippets passed to
@@ -160,6 +162,39 @@ grep -q 'rc=0 out=\[\]' <<<"$out" && grep -q 'predates --check' <<<"$out" \
 out="$(HELP='Error response from daemon: no such image' HELP_RC=1 OUT='' CHECK_RC=0 ca)"
 grep -q 'rc=2 out=\[\]' <<<"$out" && grep -q 'no such image' <<<"$out" \
   && ok "image that cannot start: fails, with the reason" || bad "start-failure case: $out"
+
+echo "== run_as_deploy_user"
+mkdir -p "$tmp/rbin"
+# docker info prints $STUB_INFO_OUT and exits $STUB_INFO_RC; sudo prints its arguments.
+printf '#!/usr/bin/env bash\nprintf "%%s\\n" "${STUB_INFO_OUT:-}"\nexit "${STUB_INFO_RC:-0}"\n' > "$tmp/rbin/docker"
+printf '#!/usr/bin/env bash\necho "SUDO $*"\n' > "$tmp/rbin/sudo"
+chmod +x "$tmp/rbin/docker" "$tmp/rbin/sudo"
+denied='permission denied while trying to connect to the docker API at unix:///var/run/docker.sock'
+me="$(id -un)"
+# rad [VAR=value...]: run_as_deploy_user for a sample command; prints output and "rc=N" (or
+# "continued" when it returned, i.e. the command goes on as the current user).
+rad() {
+  env PATH="$tmp/rbin:$PATH" "$@" bash -c "source '$here/lib.sh'; run_as_deploy_user /x/deploy/release.sh 'a b' c; echo continued" 2>&1
+  echo "rc=$?"
+}
+out="$(rad STUB_INFO_RC=0 RECS_DEPLOY_USER=root)"
+grep -q continued <<<"$out" && ! grep -q SUDO <<<"$out" && ok "Docker reachable: runs as is" || bad "reachable case: $out"
+out="$(rad STUB_INFO_RC=1 STUB_INFO_OUT='Cannot connect to the Docker daemon. Is the docker daemon running?' RECS_DEPLOY_USER=root)"
+grep -q continued <<<"$out" && ! grep -q SUDO <<<"$out" && ok "other Docker error: left to the real command" || bad "other-error case: $out"
+if [[ "$me" != root ]]; then
+  out="$(rad STUB_INFO_RC=1 STUB_INFO_OUT="$denied" RECS_DEPLOY_USER=root)"
+  grep -qx 'SUDO -u root -H -- /x/deploy/release.sh a b c' <<<"$out" && ! grep -q continued <<<"$out" \
+    && ok "permission denied: re-runs the same command as the deploy user" || bad "re-run case: $out"
+  grep -q "re-running as root" <<<"$out" && ok "re-run logged" || bad "re-run not logged: $out"
+else
+  echo "  skip: re-run case (tests run as root)"
+fi
+out="$(rad STUB_INFO_RC=1 STUB_INFO_OUT="$denied" RECS_DEPLOY_USER="$me")"
+grep -q 'rc=1' <<<"$out" && grep -q 'docker group' <<<"$out" && ! grep -q SUDO <<<"$out" \
+  && ok "already the deploy user: fails, naming the docker group" || bad "same-user case: $out"
+out="$(rad STUB_INFO_RC=1 STUB_INFO_OUT="$denied" RECS_DEPLOY_USER=no-such-user-for-tests)"
+grep -q 'rc=1' <<<"$out" && grep -q 'docker group' <<<"$out" && ! grep -q SUDO <<<"$out" \
+  && ok "no deploy user on this host: fails, naming the docker group" || bad "missing-user case: $out"
 
 if [[ $fails -gt 0 ]]; then
   echo "FAIL: $fails lib check(s) failed" >&2

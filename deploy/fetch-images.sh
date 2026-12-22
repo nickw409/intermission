@@ -52,8 +52,11 @@ for name in "${IMAGES[@]}"; do
   log "pulling $ref"
   if ! pull_out="$(docker pull "$ref" 2>&1)"; then
     printf '%s\n' "$pull_out" | tail -n 2 >&2
-    log "no published image $ref (not published yet, the package is not public, or no network)"
     cleanup_pulled
+    # Not a registry problem: a local build could not reach Docker either, so stop (exit 1).
+    [[ "$pull_out" == *"permission denied"*"docker"* ]] \
+      && die "cannot reach the Docker daemon (permission denied): run this as the deploy user, or another member of the docker group"
+    log "no published image $ref (not published yet, the package is not public, or no network)"
     exit 2
   fi
   pulled+=("$ref")

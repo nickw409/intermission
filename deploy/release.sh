@@ -16,6 +16,8 @@
 # re-checks it. Exits non-zero on any failure.
 # shellcheck source=lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+# From an account outside the docker group, re-run this same command as the deploy user.
+run_as_deploy_user "$DEPLOY_DIR/release.sh" "$@"
 
 HISTORY="$HISTORY_FILE"
 rollback=1

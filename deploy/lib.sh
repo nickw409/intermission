@@ -18,6 +18,22 @@ IMAGES=(api model train web backup)
 log() { printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >&2; }
 die() { log "ERROR: $*"; exit 1; }
 
+# run_as_deploy_user CMD [ARG...]: only root and the docker group can reach the Docker daemon. When
+# this user cannot (an admin account, say) and the deploy user exists and is someone else, re-run
+# CMD as the deploy user through sudo, so the script works from any admin shell. Any other Docker
+# error is left for the real command to report. RECS_DEPLOY_USER names the deploy user (default
+# deploy). sudo resets the environment, so RECS_* overrides do not carry over.
+run_as_deploy_user() {
+  local out user="${RECS_DEPLOY_USER:-deploy}"
+  out="$(docker info --format '{{.ServerVersion}}' 2>&1)" && return 0
+  [[ "$out" == *"permission denied"* ]] || return 0
+  if [[ "$(id -un)" == "$user" ]] || ! id "$user" >/dev/null 2>&1; then
+    die "cannot reach the Docker daemon (permission denied): run this as $user, or as another member of the docker group"
+  fi
+  log "no Docker access as $(id -un); re-running as $user (sudo -u $user)"
+  exec sudo -u "$user" -H -- "$@"
+}
+
 # require_env_file: the env file exists, is private (forced to 0600) and holds no placeholder
 # secrets from .env.example. Every script calls it before starting or running any container.
 require_env_file() {
