@@ -17,6 +17,7 @@ Runs `docker compose config --format json` for each stack variant and checks:
 
 Usage: deploy/tests/check_compose.py   (uses deploy/.env.example; needs docker compose)
 """
+import ipaddress
 import json
 import os
 import subprocess
@@ -174,6 +175,27 @@ def check_dev_isolated(prod, dev):
             fail(variant, f"dev volume {vol} resolves to {name}")
 
 
+def check_egress(variant, cfg):
+    """Only recs-api joins egress, the one network the host firewall lets out
+    (deploy/firewall.sh), and it resolves names through public resolvers, never the LAN's."""
+    services = cfg["services"]
+    on_egress = sorted(n for n, s in services.items() if "egress" in (s.get("networks") or {}))
+    if "api" in services and on_egress != ["api"]:
+        fail(variant, f"services on egress are {on_egress}, want only api")
+    if "api" in services:
+        dns = services["api"].get("dns") or []
+        if not dns:
+            fail(variant, "api: no dns servers set (it would use the host's LAN resolvers)")
+        for a in dns:
+            try:
+                ip = ipaddress.ip_address(a)
+            except ValueError:
+                fail(variant, f"api: dns {a!r} is not an IP address")
+                continue
+            if not ip.is_global:
+                fail(variant, f"api: dns {a} is not a public address")
+
+
 def check_monitoring_networks(variant, cfg):
     """node-exporter sits only on internal networks; it never mounts the host root."""
     services, networks = cfg["services"], cfg.get("networks") or {}
@@ -211,6 +233,7 @@ def main():
             if set(services) != {"caddy", "api", "model"}:
                 fail(variant, f"default services are {sorted(services)}, want caddy, api, model")
         check_monitoring_networks(variant, cfg)
+        check_egress(variant, cfg)
         configs[variant] = cfg
         print(f"checked {variant}: {len(services)} services: {', '.join(sorted(services))}")
 

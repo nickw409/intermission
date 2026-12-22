@@ -80,6 +80,10 @@ services:
       - model-socket:/run/recs
     tmpfs:
       - /tmp:size=64m,mode=1777
+    # Public resolvers for the TMDB lookups. Docker's embedded DNS forwards api's queries to these
+    # instead of the host's resolvers (the LAN router, Tailscale MagicDNS), so the host firewall
+    # can keep every container away from the LAN, DNS included (deploy/runbooks/firewall.md).
+    dns: [9.9.9.9, 149.112.112.112]
     # backend: caddy -> api (internal, no egress). egress: TMDB (posters, movie details) only.
     networks: [backend, egress]
     depends_on: [model]
@@ -247,7 +251,12 @@ networks:
   frontend: {}
   backend:
     internal: true
-  egress: {}
+  # The only network with a way out. On the production host, deploy/.env names its bridge
+  # (RECS_EGRESS_BRIDGE=br-intm-egress) so the host firewall can let this bridge, and no other,
+  # reach the internet. Unset, Docker picks its usual br-<id> name.
+  egress:
+    driver_opts:
+      com.docker.network.bridge.name: ${RECS_EGRESS_BRIDGE:-}
   # Monitoring traffic (Prometheus <-> node-exporter, Grafana -> Prometheus).
   metrics:
     internal: true

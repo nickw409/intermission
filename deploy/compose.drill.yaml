@@ -13,6 +13,14 @@ services:
       - drill-db:/srv/data/db
       - ${RECS_DATA_DIR:-../data}/backups:/srv/data/backups:ro
 
+# The drill shares deploy/.env with production, so it would ask for production's egress bridge
+# name (RECS_EGRESS_BRIDGE) and clash with it. It gets its own; the host firewall gives that
+# bridge no way out, which the drill does not need (the smoke test never calls TMDB).
+networks:
+  egress:
+    driver_opts:
+      com.docker.network.bridge.name: br-intm-drill
+
 volumes:
   drill-db:
   drill-exports:
