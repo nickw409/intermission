@@ -58,10 +58,16 @@ jobs:
         run: deploy/tests/test_init_data.sh
       - name: nightly.sh steps (retrain local / off)
         run: deploy/tests/test_nightly.sh
-      - name: host firewall rules (fake host, container and LAN in network namespaces)
-        run: |
-          sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends nftables
-          sudo deploy/tests/test_firewall.sh
+      # As root in Debian bookworm, the production host's nftables (1.0.6) and iproute2; root
+      # also runs the cases that need a second uid. --privileged: the test builds network
+      # namespaces; it never touches the runner's own firewall.
+      - name: host firewall rules (fake host, containers and LAN in network namespaces)
+        run: >-
+          docker run --rm --privileged -v "$PWD/deploy:/deploy:ro"
+          debian@sha256:b67460dbc208490b4a9bc304fbf64bdbba683ac535343686e2fe5639eeffd9e6
+          bash -c 'apt-get update -q && DEBIAN_FRONTEND=noninteractive apt-get install -y -q
+          --no-install-recommends nftables iproute2 python3-minimal iputils-ping procps
+          && /deploy/tests/test_firewall.sh'
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with: { go-version: '1.27.5', cache-dependency-path: deploy/tools/recs-backup/go.sum }
       - name: recs-backup vet, staticcheck, govulncheck, tests
