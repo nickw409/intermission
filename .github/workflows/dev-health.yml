@@ -1,0 +1,58 @@
+# Keeps one issue labelled ci-broken open while ci or release is red on dev, and closes it once
+# both pass again (tools/ci/dev-health.sh). Agents merge into dev without waiting for CI and check
+# for that issue when a session starts (CLAUDE.md rule 14), instead of each one watching its
+# own run.
+#
+# The script reconciles: every run reads the newest finished push run of ci and release on dev
+# and makes the issue match, so a dropped or out-of-order trigger costs nothing. The hourly run
+# catches anything the triggers miss (for example a workflow file on dev that fails to parse).
+#
+# workflow_run and schedule only fire for workflow files on the default branch, so this takes
+# effect once it reaches main. It runs trusted code from main and uses only the triggering run's
+# metadata (conclusion, run URL), never the commit's contents.
+#
+# Every action is pinned to a full commit SHA.
+name: dev-health
+on:
+  workflow_run:
+    workflows: [ci, release]
+    types: [completed]
+    branches: [dev]
+  schedule:
+    - cron: '23 * * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+
+jobs:
+  report:
+    # Security-relevant: only runs from pushes to this repository's dev branch. A fork PR whose
+    # branch is named dev, or a fork workflow named ci, must never reach a job holding
+    # issues: write.
+    if: >-
+      github.event_name != 'workflow_run' || (
+        github.event.workflow_run.event == 'push'
+        && github.event.workflow_run.head_branch == 'dev'
+        && github.event.workflow_run.head_repository.full_name == github.repository)
+    # Job-level, so runs the condition skips never occupy the group. One at a time, so two
+    # failures at once cannot open two issues; a dropped pending run costs nothing (reconcile).
+    concurrency:
+      group: dev-health
+      cancel-in-progress: false
+    timeout-minutes: 5
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      issues: write
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - name: Open, comment on or close the ci-broken issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          RUN_URL: ${{ github.event.workflow_run.html_url }}
+        run: tools/ci/dev-health.sh

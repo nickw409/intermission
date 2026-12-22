@@ -20,8 +20,12 @@ const MaxBodyBytes = 64 << 10
 // HealthTimeout bounds the recs-model check in /healthz.
 const HealthTimeout = time.Second
 
-// Register adds httpx-owned routes (/healthz) to mux.
-func Register(mux *http.ServeMux, d *app.Deps) {
+// Register adds httpx-owned routes (/healthz, /metrics) to mux.
+func Register(mux *http.ServeMux, d *app.Deps) { registerWith(mux, d, defaultMetrics) }
+
+func registerWith(mux *http.ServeMux, d *app.Deps, m *metrics) {
+	// Prometheus only: Caddy never proxies /metrics (see metrics.go).
+	mux.Handle(metricsRoute, m.handler())
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		if healthy(r.Context(), d) {
@@ -55,11 +59,16 @@ func healthy(ctx context.Context, d *app.Deps) bool {
 //     the response and store it in the request context;
 //  2. access log: one JSON line per request with request_id, method, route,
 //     status, latency_ms and user_id (when a session was found). It never
-//     logs bodies, query strings, cookies or other headers;
+//     logs bodies, query strings, cookies or other headers. The same route,
+//     status and latency feed the /metrics counters (metrics.go), except for
+//     the scrapes of /metrics itself, and for a request aborted with
+//     http.ErrAbortHandler, which is neither logged nor counted;
 //  3. panic recovery: 500 internal, details only in the log;
 //  4. CSRF for every mutating method (see csrf.go);
 //  5. the 64 KB body cap (http.MaxBytesReader; DecodeJSON maps it to 413).
-func Wrap(h http.Handler, d *app.Deps) http.Handler {
+func Wrap(h http.Handler, d *app.Deps) http.Handler { return wrapWith(h, d, defaultMetrics) }
+
+func wrapWith(h http.Handler, d *app.Deps, m *metrics) http.Handler {
 	logger := d.Logger
 	if logger == nil {
 		logger = slog.Default()
@@ -77,6 +86,7 @@ func Wrap(h http.Handler, d *app.Deps) http.Handler {
 		ctx = context.WithValue(ctx, infoKey{}, info)
 		r = r.WithContext(ctx)
 		sw := &statusWriter{ResponseWriter: w}
+		panicked := false
 
 		func() {
 			defer func() {
@@ -84,6 +94,7 @@ func Wrap(h http.Handler, d *app.Deps) http.Handler {
 					if v == http.ErrAbortHandler {
 						panic(v)
 					}
+					panicked = true
 					logger.LogAttrs(ctx, slog.LevelError, "panic",
 						slog.String("request_id", id),
 						slog.Any("value", v),
@@ -105,12 +116,22 @@ func Wrap(h http.Handler, d *app.Deps) http.Handler {
 		if route == "" {
 			route = "unmatched"
 		}
+		elapsed := time.Since(start)
+		if route != metricsRoute {
+			// A handler that panics after writing its header has already sent that
+			// status, but the request failed: count it as the 500 it is.
+			code := sw.status()
+			if panicked {
+				code = http.StatusInternalServerError
+			}
+			m.observe(route, code, elapsed.Seconds())
+		}
 		attrs := []slog.Attr{
 			slog.String("request_id", id),
 			slog.String("method", r.Method),
 			slog.String("route", route),
 			slog.Int("status", sw.status()),
-			slog.Float64("latency_ms", float64(time.Since(start).Microseconds())/1000),
+			slog.Float64("latency_ms", float64(elapsed.Microseconds())/1000),
 		}
 		if uid := info.userID.Load(); uid != 0 {
 			attrs = append(attrs, slog.Int64("user_id", uid))

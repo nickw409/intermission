@@ -1,0 +1,11 @@
+# Re-applies the host firewall every 15 minutes (deploy/runbooks/firewall.md), so a new LAN
+# subnet or IPv6 prefix is blocked without a reboot. An unchanged ruleset is left alone.
+[Unit]
+Description=Re-apply the Intermission host firewall
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=15min
+
+[Install]
+WantedBy=timers.target

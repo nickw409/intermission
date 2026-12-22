@@ -1,0 +1,25 @@
+# Host firewall: keeps the containers and the host out of the LAN and the tailnet
+# (deploy/firewall.sh). Install: see deploy/runbooks/firewall.md.
+#
+# Runs a root-owned copy of the script (/usr/local/sbin/intermission-firewall), never the one in
+# the repo checkout, so whoever can write the checkout cannot run code as root through it.
+# Applied at boot before Docker starts any container, and again by intermission-firewall.timer
+# (a changed LAN prefix is picked up; an unchanged ruleset is skipped).
+[Unit]
+Description=Intermission host firewall
+Wants=network-online.target
+After=network-online.target
+Before=docker.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/default/intermission-firewall
+ExecStart=/usr/local/sbin/intermission-firewall apply
+CapabilityBoundingSet=CAP_NET_ADMIN
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target

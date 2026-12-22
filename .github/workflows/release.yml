@@ -3,9 +3,9 @@
 # On every push to main: build all five images tagged with the short SHA
 # (intermission-{api,model,train,web,backup}:<sha>), run the image and edge gates against
 # them, and keep the image set as a workflow artifact for 7 days.
-# On every pull request: the same gates, without the artifact. Both jobs are required checks on
-# main, so the workflow must run on every PR (a path filter would leave them pending forever);
-# the images are built from all of the code, not just deploy/.
+# On every push to dev and every pull request: the same gates, without the artifact. Both jobs
+# are required checks on main, so the workflow must run on every PR (a path filter would leave
+# them pending forever); the images are built from all of the code, not just deploy/.
 #
 # Publishing (#97), push to main only, after both gates pass:
 #   publish  builds the set natively on amd64 and on arm64 (production is a Raspberry Pi 4),
@@ -25,16 +25,19 @@
 name: release
 on:
   push:
-    branches: [main]
+    # dev runs the gates only (publishing is main-only, below); a failure opens a ci-broken
+    # issue (dev-health.yml).
+    branches: [main, dev]
   pull_request:
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
-  # Pushes get one group per commit, so no main run is ever cancelled or dropped from the queue
-  # (each commit gets its gates and its published image set). PR runs share a group per ref and
+  # Pushes get one group per branch and commit, so no main or dev run is ever cancelled or
+  # dropped from the queue (each commit gets its gates and, on main, its published image set),
+  # and a commit pushed to both branches gets a run on each. PR runs share a group per ref and
   # superseded ones are cancelled.
-  group: release-${{ github.event_name == 'push' && github.sha || github.ref }}
+  group: release-${{ github.event_name == 'push' && format('{0}-{1}', github.ref, github.sha) || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -58,6 +61,16 @@ jobs:
         run: deploy/tests/test_init_data.sh
       - name: nightly.sh steps (retrain local / off)
         run: deploy/tests/test_nightly.sh
+      # As root in Debian bookworm, the production host's nftables (1.0.6) and iproute2; root
+      # also runs the cases that need a second uid. --privileged: the test builds network
+      # namespaces; it never touches the runner's own firewall.
+      - name: host firewall rules (fake host, containers and LAN in network namespaces)
+        run: >-
+          docker run --rm --privileged -v "$PWD/deploy:/deploy:ro"
+          debian@sha256:b67460dbc208490b4a9bc304fbf64bdbba683ac535343686e2fe5639eeffd9e6
+          bash -c 'apt-get update -q && DEBIAN_FRONTEND=noninteractive apt-get install -y -q
+          --no-install-recommends nftables iproute2 python3-minimal iputils-ping procps
+          && /deploy/tests/test_firewall.sh'
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with: { go-version: '1.27.5', cache-dependency-path: deploy/tools/recs-backup/go.sum }
       - name: recs-backup vet, staticcheck, govulncheck, tests
@@ -77,6 +90,8 @@ jobs:
           promtool check rules /deploy/alerts/intermission.yml
           promtool check config /deploy/monitoring/prometheus.yml
           promtool test rules /deploy/tests/alerts.test.yml
+      - name: Alertmanager config is valid and routes each alert where it should
+        run: deploy/tests/check_alertmanager.sh
 
   images:
     name: images (build, non-root/no-shell, edge)

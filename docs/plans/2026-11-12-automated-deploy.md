@@ -1,6 +1,6 @@
 # Automated deploy (follow-up plan)
 
-Status: **step 0 done**: merged in PR #68 (`ca223ad`, 2026-11-12) but not deployed yet (the next `release.sh` deploys it). Steps 1–4 have not started.
+Status: **step 0 done** (PR #68, 2026-11-12). **Step 1 built** (2026-12-21): Alertmanager with ntfy.sh push and a Healthchecks.io heartbeat; live once deployed and set up (`deploy/runbooks/monitoring.md`, "Alert delivery"). Steps 2–4 have not started.
 
 Today a release reaches the site only when someone runs `deploy/release.sh <sha>` on the host.
 CI builds and checks images on every push to `main` but cannot deploy (no registry, no access to
@@ -21,7 +21,11 @@ retrain handled safely.
   runs do not take `ops.lock`; the full `release.sh` flow has no automated test (only its
   `lib.sh` pieces, with `compose` stubbed).
 
-## Step 1: alert delivery (prerequisite, owner decision)
+## Step 1: alert delivery (built 2026-12-21)
+
+Owner decisions: ntfy.sh push for alerts and Healthchecks.io for a dead-man's-switch heartbeat
+(the always-firing `Watchdog` rule), both as outbound exceptions to the network rule. The URLs
+are secret files in `data/ops/alerting/`, not `deploy/.env`. The proposal it replaced:
 
 Nothing pushes alerts to the owner yet (`deploy/runbooks/monitoring.md`, "Known gaps"; audit
 follow-up SA6-2). Unattended deploys are not safe until a blocked or failed one reaches a person.
