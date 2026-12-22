@@ -2,7 +2,7 @@
 #   site down 5 min; 5xx > 1% over 10 min; /api/recommend p99 > 250 ms over 10 min;
 #   nightly export, retrain or backup failed (plus: restore drill failed or >35 days old); disk > 85%.
 #
-# Metric names this file expects (reconcile with recs-api when its /metrics lands):
+# Metric names this file expects (recs-api: api/internal/httpx/metrics.go):
 #   recs_api_http_requests_total{route, code}             counter, route = ServeMux pattern
 #   recs_api_http_request_duration_seconds_bucket{route}  histogram
 #   intermission_job_last_status{task}                    0 = ok, 1 = failed   (deploy/nightly.sh)
