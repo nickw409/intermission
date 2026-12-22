@@ -82,7 +82,7 @@ arm64 by #97's `publish (arm64)` job (image build plus the edge gate), not by a 
 - `MODEL_MEM_LIMIT=1g` (162 MiB measured peak); keep api at 768m and caddy at 256m.
 - `MODEL_OMP_THREADS`: the Pi has 4 cores; start at 2 and confirm in §5.
 - Remove `NODE_EXPORTER_DATA_PROPAGATION=` (a WSL2-only workaround).
-- The monitoring profile (Prometheus 1g + Grafana 512m limits) fits on 4 GB but is the first thing
+- The monitoring profile (Prometheus 1g + Alertmanager 128m + node-exporter 128m limits; Grafana's 512m only with the `dashboards` profile) fits on 4 GB but is the first thing
   to move off the Pi if memory gets tight.
 - `train` and `model-check` keep their profiles; `train` is not run on the Pi.
 

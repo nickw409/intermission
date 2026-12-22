@@ -16,7 +16,7 @@
 #   data/raw            unchanged              (owner's download) train (read-only mount)
 #   data/ops            root:root        0755  -                 -
 #   data/ops/textfile   RECS_OPS_OWNER   0755  deploy scripts    node-exporter
-#   data/ops/alerting   RECS_OPS_OWNER:65532 2750  the owner     alertmanager (group; files 0640)
+#   data/ops/alerting   RECS_OPS_OWNER:10005 2750  the owner     alertmanager (group; files 0640)
 #
 # RECS_OPS_OWNER (a user name or UID) is the account that runs the deploy scripts: they write
 # job status files into data/ops/textfile. It defaults to the user who ran sudo, so on a host
@@ -89,13 +89,16 @@ install -d -o "$ops_uid" -g "$ops_gid" -m 0755 "$DATA/ops/textfile"
 chown -R "$ops_uid:$ops_gid" "$DATA/ops/textfile"
 echo "  ops/textfile       $ops_uid:$ops_gid 0755"
 # The alert delivery URLs (ntfy topic, Healthchecks ping URL): secrets the deploy user writes
-# and only Alertmanager (uid/gid 65532) may read. setgid keeps new files in group 65532; the
+# and only Alertmanager (uid/gid 10005) may read. setgid keeps new files in group 10005; the
 # modes are reset on every run, so a file written with a strict umask becomes readable to it.
-# chmod -R and chown -R ignore symlinks met inside the tree.
+# chown -R never follows symlinks (it changes the link itself). The mode pass runs as the
+# owner, not root: the owner can swap a file for a symlink while it runs, and root would then
+# chmod the link's target.
 refuse_symlinks ops/alerting
-install -d -o "$ops_uid" -g 65532 -m 2750 "$DATA/ops/alerting"
-chown -R "$ops_uid:65532" "$DATA/ops/alerting"
-chmod -R u=rwX,g=rX,o= "$DATA/ops/alerting"
+install -d -o "$ops_uid" -g 10005 -m 2750 "$DATA/ops/alerting"
+chown -R "$ops_uid:10005" "$DATA/ops/alerting"
+setpriv --reuid="$ops_uid" --regid="$ops_gid" --clear-groups -- \
+  chmod -R u=rwX,g=rX,o= "$DATA/ops/alerting"
 chmod 2750 "$DATA/ops/alerting"
-echo "  ops/alerting       $ops_uid:65532 2750"
+echo "  ops/alerting       $ops_uid:10005 2750"
 echo "done"

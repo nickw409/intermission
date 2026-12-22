@@ -67,19 +67,30 @@ su deploy -s /bin/bash -c "ln -s /tmp/victim $D/ops"
 if RECS_DATA_DIR=$D RECS_OPS_OWNER=deploy /deploy/init-data.sh >/dev/null 2>&1; then bad "exit 0"; else ok "exit non-zero"; fi
 [[ "$(owner /tmp/victim) $(stat -c %a /tmp/victim)" == "root:root 700" ]] && ok "/tmp/victim untouched" || bad "/tmp/victim now $(owner /tmp/victim) $(stat -c %a /tmp/victim)"
 
-echo "== ops/alerting: the deploy user writes the alert URLs, Alertmanager (65532) reads them"
+echo "== ops/alerting: the deploy user writes the alert URLs, Alertmanager (10005) reads them"
 D=/tmp/d6
-groupadd -g 65532 am && useradd -u 65532 -g 65532 -M -s /usr/sbin/nologin am
+groupadd -g 10005 am && useradd -u 10005 -g 10005 -M -s /usr/sbin/nologin am
 RECS_DATA_DIR=$D RECS_OPS_OWNER=deploy /deploy/init-data.sh >/dev/null
 got="$(stat -c "%U:%g %a" $D/ops/alerting)"
-[[ "$got" == "deploy:65532 2750" ]] && ok "ops/alerting $got" || bad "ops/alerting $got (want deploy:65532 2750)"
+[[ "$got" == "deploy:10005 2750" ]] && ok "ops/alerting $got" || bad "ops/alerting $got (want deploy:10005 2750)"
+su deploy -s /bin/bash -c "umask 027; printf https://hc.example/p > $D/ops/alerting/healthchecks_url"
+got="$(stat -c "%U:%g %a" $D/ops/alerting/healthchecks_url)"
+[[ "$got" == "deploy:10005 640" ]] && ok "the runbook way (umask 027, no re-run): $got" || bad "healthchecks_url $got (want deploy:10005 640)"
+su am -s /bin/bash -c "cat $D/ops/alerting/healthchecks_url" >/dev/null 2>&1 && ok "uid 10005 reads it without a re-run" || bad "uid 10005 cannot read it"
 su deploy -s /bin/bash -c "umask 077; printf https://ntfy.example/t > $D/ops/alerting/ntfy_url" && ok "deploy can write" || bad "deploy cannot write"
 RECS_DATA_DIR=$D RECS_OPS_OWNER=deploy /deploy/init-data.sh >/dev/null
 got="$(stat -c "%U:%g %a" $D/ops/alerting/ntfy_url)"
-[[ "$got" == "deploy:65532 640" ]] && ok "a re-run makes ntfy_url $got" || bad "ntfy_url $got (want deploy:65532 640)"
-su am -s /bin/bash -c "cat $D/ops/alerting/ntfy_url" >/dev/null 2>&1 && ok "uid 65532 can read it" || bad "uid 65532 cannot read it"
+[[ "$got" == "deploy:10005 640" ]] && ok "a re-run makes ntfy_url $got" || bad "ntfy_url $got (want deploy:10005 640)"
+su am -s /bin/bash -c "cat $D/ops/alerting/ntfy_url" >/dev/null 2>&1 && ok "uid 10005 can read it" || bad "uid 10005 cannot read it"
 su admin -s /bin/bash -c "cat $D/ops/alerting/ntfy_url" >/dev/null 2>&1 && bad "another user can read it" || ok "other users cannot read it"
 [[ "$(owner $D/ops) $(stat -c %a $D/ops)" == "root:root 755" ]] && ok "ops still root:root 0755" || bad "ops $(owner $D/ops)"
+
+echo "== symlink planted inside ops/alerting: its target keeps its owner and mode"
+install -m 0755 /dev/null /tmp/victim3
+su deploy -s /bin/bash -c "ln -s /tmp/victim3 $D/ops/alerting/evil"
+RECS_DATA_DIR=$D RECS_OPS_OWNER=deploy /deploy/init-data.sh >/dev/null 2>&1 && ok "exit 0" || bad "exit non-zero"
+[[ "$(owner /tmp/victim3) $(stat -c %a /tmp/victim3)" == "root:root 755" ]] && ok "/tmp/victim3 untouched" || bad "/tmp/victim3 now $(owner /tmp/victim3) $(stat -c %a /tmp/victim3)"
+rm -f $D/ops/alerting/evil
 
 echo "== symlink planted at ops/alerting: refused, target untouched"
 mkdir -p /tmp/victim2 && chmod 0700 /tmp/victim2

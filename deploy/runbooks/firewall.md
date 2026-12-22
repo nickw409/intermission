@@ -177,7 +177,11 @@ sudo journalctl -k | grep intermission-fw                         # what was dro
 ```
 
 - `container_to_lan`, `container_egress`, `container_to_host`: a container tried something the
-  stack never does. Treat it as a possible compromise (`take-offline.md`).
+  stack never does. Treat it as a possible compromise (`take-offline.md`). One harmless cause
+  first: `container_egress` drops to public addresses on port 443, from the alerts bridge's
+  subnet (`docker network inspect intermission_alerts`), while the bridge is not named
+  `br-intm-alerts` (`RECS_ALERT_BRIDGE` missing from `deploy/.env`, or the network not yet
+  recreated): that is Alertmanager failing to deliver alerts (`monitoring.md`).
 - `lan_to_container`: something on the LAN or tailnet tried to reach a container directly.
 - `host_to_lan`: usually a new service on the host that wants the LAN; find out what before
   allowing it.

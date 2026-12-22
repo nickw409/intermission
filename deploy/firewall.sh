@@ -268,6 +268,9 @@ render() {
 	if ! [[ $ALERT_BRIDGE =~ ^[A-Za-z0-9_.-]{1,15}$ ]]; then
 		die "RECS_FW_ALERT_BRIDGE is not an interface name: '$ALERT_BRIDGE'"
 	fi
+	if [[ $ALERT_BRIDGE == "$EGRESS_BRIDGE" ]]; then
+		die "RECS_FW_ALERT_BRIDGE and RECS_FW_EGRESS_BRIDGE are both '$ALERT_BRIDGE': they must differ"
+	fi
 
 	local lan4=("${STATIC_LAN4[@]}") lan6=("${STATIC_LAN6[@]}") dns4=() dns6=() gw4=() gw6=()
 	local a extra=() rt dns uids

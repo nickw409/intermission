@@ -180,6 +180,7 @@ serve() { # serve NS TCP_PORTS UDP_PORTS [ADDR/PORT...]
 serve lan 22,53,80,443 53,67,123,5351,41641 203.0.113.10/53 2001:db8:ff::10/53
 serve host 2222 ""
 serve api 8080 ""
+serve am 9093 ""
 
 # run_probe FROM PROTO ADDR PORT [SPORT] -> the probe's exit code. FROM "host-nobody" runs it
 # on the host as uid 65534 (real root only).
@@ -218,6 +219,8 @@ api  tcp 192.168.77.2    2222 - blocked  # the host, on its LAN address
 am   tcp 203.0.113.10    443  - open     # Alertmanager -> ntfy.sh, Healthchecks.io
 am   tcp 2001:db8:ff::10 443  - open     # ... over IPv6
 am   udp 203.0.113.10    53   - open     # Alertmanager -> a public DNS resolver
+am   tcp 203.0.113.10    53   - open     # ... over TCP
+am   udp 2001:db8:ff::10 53   - open     # ... over IPv6
 am   tcp 203.0.113.10    80   - blocked  # the internet on anything but 443 and 53
 am   udp 192.168.77.1    53   - blocked  # the LAN's resolver
 am   tcp 192.168.77.1    80   - blocked  # the router's admin page
@@ -232,6 +235,7 @@ web  tcp 2001:db8:ff::10 443  - blocked  # ... over IPv6
 web  tcp 192.168.77.1    80   - blocked  # ... nor the LAN
 web  tcp 172.31.0.1      2222 - blocked  # ... nor the host
 lan  tcp 172.30.0.2      8080 - blocked  # the LAN reaching a container directly
+lan  tcp 172.29.0.2      9093 - blocked  # ... Alertmanager on its bridge too
 lan  tcp 192.168.77.2    2222 - open     # inbound from the LAN to the host (SSH) is untouched
 host tcp 203.0.113.10    80   - open     # the host may reach the internet freely
 host tcp 2001:db8:ff::10 443  - open     # ... over IPv6 too
@@ -363,7 +367,8 @@ echo "== bad settings are refused before anything changes"
 before="$(nft -s list table inet intermission_fw)"
 for bad_env in 'RECS_FW_DNS=1.2.3.4;drop' 'RECS_FW_DNS=0.0.0.0/0' 'RECS_FW_EXTRA_BLOCK=10.0.0.0/8}' \
 	'RECS_FW_TAILSCALE_PORT=99999' 'RECS_FW_EGRESS_BRIDGE=br-"x"' 'RECS_FW_ALERT_BRIDGE=br-"x"' \
-	'RECS_FW_ALERT_BRIDGE=br-intm-alerts-too-long' 'RECS_FW_ALERT_BRIDGE='; do
+	'RECS_FW_ALERT_BRIDGE=br-intm-alerts-too-long' 'RECS_FW_ALERT_BRIDGE=' \
+	'RECS_FW_ALERT_BRIDGE=br-intm-egress'; do
 	if env "$bad_env" "$here/firewall.sh" apply >"$tmp/out" 2>&1; then bad "$bad_env accepted"
 	else ok "$bad_env refused"; fi
 done

@@ -3,20 +3,25 @@
 #
 #   ntfy.sh            every alert except Watchdog, as a push notification. Priority by severity:
 #                      page = 5 (urgent), warn = 3, info = 2. Resolved alerts are sent too.
-#   Healthchecks.io    the always-firing Watchdog alert, every minute. If the pings stop (the host,
+#   Healthchecks.io    the always-firing Watchdog alert, every minute or two. If the pings stop (the host,
 #                      Docker, Prometheus or Alertmanager is down, or the network is), Healthchecks
 #                      notifies the owner: the one failure this host cannot report itself.
 #
 # Neither URL is in this file. Each is a secret kept in its own file under
 # data/ops/alerting/ (deploy/runbooks/monitoring.md, "Alert delivery"): anyone with the ntfy
 # URL can read and fake the alerts, and anyone with the ping URL can fake the heartbeat.
-# A missing file only fails that receiver's sends (logged); Alertmanager still starts.
+# A missing file only fails that receiver's sends (logged, the URL redacted); Alertmanager
+# still starts, and it reads the files on every send, so a change needs no restart.
 #
-# Messages carry the alert name, its summary and the runbook path; never host or tailnet
-# names (the rules' summaries don't contain any). ntfy formats Alertmanager's JSON itself
+# The rendered message carries the alert name, its summary and the runbook path. ntfy.sh (and
+# Healthchecks.io, as the ping body) also receive Alertmanager's whole JSON payload: labels,
+# annotations, and the externalURL / generatorURL links. Those are pinned to compose service
+# names (--web.external-url in deploy/compose.yaml, enforced by check_compose.py), so no host
+# or tailnet name leaves the host; the rules' labels and summaries hold none either. ntfy formats Alertmanager's JSON itself
 # (X-Template: yes, Go templates over the webhook payload): https://docs.ntfy.sh/publish/#message-templating
 #
-# Checked in CI with `amtool check-config` (.github/workflows/release.yml).
+# Checked in CI by deploy/tests/check_alertmanager.sh: the config is valid and each kind of
+# alert reaches the receiver it should.
 
 route:
   receiver: ntfy-warn
@@ -37,8 +42,8 @@ route:
       receiver: ntfy-info
       repeat_interval: 3d   # below Alertmanager's 5-day notification-log retention
 
-# SiteDown already says recs-api is unreachable; the error-rate and latency alerts that follow
-# from it would only repeat that.
+# Mostly a safeguard: while recs-api is unreachable its counters are not scraped, so the
+# error-rate and latency alerts rarely fire alongside SiteDown, but if one does it adds nothing.
 inhibit_rules:
   - source_matchers: ['alertname="SiteDown"']
     target_matchers: ['alertname=~"High5xxRate|RecommendP99High"']
@@ -49,7 +54,7 @@ receivers:
     webhook_configs:
       - url_file: /etc/alertmanager/secrets/ntfy_url
         send_resolved: true
-        max_alerts: 20
+        max_alerts: 10 # keeps one message well under ntfy's 4 KiB limit
         http_config:
           http_headers:
             X-Template: { values: ["yes"] }
@@ -61,7 +66,7 @@ receivers:
     webhook_configs:
       - url_file: /etc/alertmanager/secrets/ntfy_url
         send_resolved: true
-        max_alerts: 20
+        max_alerts: 10 # keeps one message well under ntfy's 4 KiB limit
         http_config:
           http_headers:
             X-Template: { values: ["yes"] }
@@ -73,7 +78,7 @@ receivers:
     webhook_configs:
       - url_file: /etc/alertmanager/secrets/ntfy_url
         send_resolved: true
-        max_alerts: 20
+        max_alerts: 10 # keeps one message well under ntfy's 4 KiB limit
         http_config:
           http_headers:
             X-Template: { values: ["yes"] }

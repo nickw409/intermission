@@ -24,7 +24,7 @@ The site is live (as of 2026-11-12). It went public through Tailscale Funnel on 
 - **Alerts** go to the owner's phone through ntfy.sh, and a Watchdog heartbeat goes to Healthchecks.io, which reports a silent host. Both need the `monitoring` profile running and the two URL files in `data/ops/alerting/` (`deploy/runbooks/monitoring.md`, "Alert delivery"). Grafana is a separate `dashboards` profile.
 - **Open plans:**
   - `docs/plans/2026-11-12-pi-migration.md`: what is left of the move (§4 desktop↔Pi transfer of exports and artifacts, §5 checks on the Pi).
-  - `docs/plans/2026-11-12-automated-deploy.md`: alert delivery, then an auto-deploy timer and auto-retrain. Steps 1–4 need owner decisions first.
+  - `docs/plans/2026-11-12-automated-deploy.md`: an auto-deploy timer and auto-retrain (step 1, alert delivery, is built). Steps 2–4 need owner decisions first.
   - `docs/plans/2026-11-12-new-releases.md`
   - `docs/plans/2026-11-11-feature-backlog.md`
   - Security follow-ups still open: `docs/security/audit-2026-11-10.md` §4.

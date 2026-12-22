@@ -24,19 +24,25 @@ them:
 
 - **ntfy.sh push** to the owner's phone for every alert. Severity sets the priority: `page`
   is urgent (5), `warn` default (3), `info` low (2). A "resolved" message follows when it
-  clears. Alerts that fire together arrive as one message; one still firing is repeated
-  every 12 h (`page`: 2 h).
+  clears (at the same priority). Alerts that fire together arrive as one message; one still
+  firing is repeated every 12 h (`page`: 2 h, `info`: 3 days).
 - **Healthchecks.io heartbeat.** The `Watchdog` rule always fires and Alertmanager pings
   Healthchecks.io with it every minute or two. If the pings stop (host down, power, network,
   Docker, Prometheus or Alertmanager dead), Healthchecks notifies you. That is the failure
   this host cannot report itself.
 
-Messages hold the alert name, its summary and the runbook path; never a host or tailnet name.
-The two URLs are secrets (anyone with the ntfy topic can read and fake the alerts; anyone
-with the ping URL can fake the heartbeat). They live in one file each in `data/ops/alerting/`,
-never in the repo or in `deploy/.env`: the deploy user writes them, and only Alertmanager
-(group 65532) can read them (`deploy/init-data.sh`). Alertmanager and recs-api are the only
-containers allowed out of the host (`firewall.md`), on their own bridges, HTTPS and DNS only.
+What leaves the host: the alert name, labels, summary and runbook path, and links that name
+compose services (`http://prometheus:9090/...`), never a host or tailnet name. The two URLs
+are secrets (anyone with the ntfy topic can read and fake the alerts; anyone with the ping
+URL can fake the heartbeat). They live in one file each in `data/ops/alerting/`, never in the
+repo or in `deploy/.env`: the deploy user writes them, and only Alertmanager (its own group,
+10005) can read them (`deploy/init-data.sh`). Alertmanager and recs-api are the only
+containers allowed out of the host (`firewall.md`), each on its own bridge, HTTPS and DNS
+only; recs-api shares no network with Alertmanager, so it cannot silence alerts.
+
+Commands below are for the production host: run them from the repo (`cd
+/srv/intermission/repo`), with `sudo -u deploy -H` in front of anything that talks to Docker
+(your admin account is not in the docker group).
 
 ### Set it up (once)
 
@@ -48,15 +54,15 @@ containers allowed out of the host (`firewall.md`), on their own bridges, HTTPS 
 2. **Healthchecks.io.** Sign up (free plan), then add a check: name `intermission watchdog`,
    **Period 5 minutes, Grace 5 minutes**. Copy its ping URL (`https://hc-ping.com/<uuid>`).
    Under Integrations, keep email, and add ntfy with the same topic so a dead host also reaches
-   your phone.
-3. **The firewall** (production host): it must let Alertmanager's bridge out. Add
+   your phone (Healthchecks then knows the topic too).
+3. **The firewall**: it must let Alertmanager's bridge out. Add
    `RECS_ALERT_BRIDGE=br-intm-alerts` to `deploy/.env`, and install the updated script
    (`firewall.md`, "Updating it"; the installed copy is root's and does not change with a
-   pull). Until both are done, alerts are dropped at the host (`apply` warns about the missing
-   bridge until the profile is up).
+   pull). Until both are done, alerts are dropped at the host.
 4. **The data directory**, after pulling the commit that has this section (it adds
    `data/ops/alerting`):
    ```bash
+   cd /srv/intermission/repo
    sudo RECS_DATA_DIR=/srv/intermission/data RECS_OPS_OWNER=deploy deploy/init-data.sh
    ```
 5. **The two URLs**, as the deploy user. `read -s` keeps them out of shell history and the
@@ -68,46 +74,66 @@ containers allowed out of the host (`firewall.md`), on their own bridges, HTTPS 
      read -rsp "Healthchecks ping URL: " u && printf "%s\n" "$u" > healthchecks_url && echo &&
      ls -l'
    ```
-   Both files: `-rw-r----- deploy 65532`. Alertmanager reads them on every send, so a change
+   Both files: `-rw-r----- deploy 10005`. Alertmanager reads them on every send, so a change
    needs no restart.
-6. **Start (or update) the profile**, as the deploy user from the repo:
+6. **Start (or update) the profile**:
    ```bash
-   docker compose -f deploy/compose.yaml --profile monitoring up -d
-   docker compose -f deploy/compose.yaml ps
+   cd /srv/intermission/repo
+   sudo -u deploy -H docker compose -f deploy/compose.yaml --profile monitoring up -d
+   sudo -u deploy -H docker compose -f deploy/compose.yaml --profile monitoring ps
    ```
-   Prometheus, Alertmanager and node-exporter should be `running`. A Grafana left over from
-   before the `dashboards` profile keeps running until `docker compose ... rm -sf grafana`.
+   Prometheus, Alertmanager and node-exporter should be `running`, and `ip -br link show
+   br-intm-alerts` should list the bridge. A Grafana started before it moved to the
+   `dashboards` profile keeps running; remove it if you don't use it:
+   ```bash
+   sudo -u deploy -H docker compose -f deploy/compose.yaml --profile dashboards rm -sf grafana
+   ```
+   `release.sh` restarts only caddy, api and model: after a deploy that changes monitoring
+   files, run the `up -d` above again.
 7. **Check it** (the acceptance test):
-   - Within 2 minutes Healthchecks shows the check as **up**.
-   - Send a test alert; your phone shows "Intermission firing: RunbookTest" within a minute,
-     and "Resolved" about 5 minutes later:
+   - Within 5 minutes Healthchecks shows the check as **up**.
+   - Send a test alert. Your phone shows "Intermission firing: RunbookTest" within a minute,
+     then "Intermission resolved: RunbookTest" 5 to 10 minutes later:
      ```bash
-     docker compose -f deploy/compose.yaml exec alertmanager amtool \
+     sudo -u deploy -H docker compose -f deploy/compose.yaml --profile monitoring exec alertmanager amtool \
        --alertmanager.url=http://127.0.0.1:9093 alert add RunbookTest severity=warn \
        '--annotation=summary="Test alert from the monitoring runbook"'
      ```
-   - Stop Alertmanager for 10 minutes (`docker compose -f deploy/compose.yaml stop
-     alertmanager`): Healthchecks reports the check down (email and push). Start it again.
+   - recs-api's network cannot reach Alertmanager (expect a timeout or "bad address", not a
+     response):
+     ```bash
+     sudo -u deploy -H docker run --rm --network intermission_egress \
+       busybox:1.37 wget -T 5 -qO- http://alertmanager:9093/-/healthy
+     ```
+   - Stop Alertmanager for 15 minutes: Healthchecks reports the check down (email and
+     push) about 10 minutes after the last ping. Then start it again:
+     ```bash
+     sudo -u deploy -H docker compose -f deploy/compose.yaml --profile monitoring stop alertmanager
+     sudo -u deploy -H docker compose -f deploy/compose.yaml --profile monitoring start alertmanager
+     ```
 
 ### Day to day
 
 - **Silence** a known problem (maintenance, a retrain you are already running):
   ```bash
-  docker compose -f deploy/compose.yaml exec alertmanager amtool \
+  sudo -u deploy -H docker compose -f deploy/compose.yaml --profile monitoring exec alertmanager amtool \
     --alertmanager.url=http://127.0.0.1:9093 silence add alertname=RetrainRecommended \
     --duration=24h --comment="retrain queued"
   ```
-  `amtool ... silence query` lists them; `silence expire <id>` ends one early. The
-  Alertmanager UI (127.0.0.1:9093, through the SSH tunnel) does the same.
+  `... amtool --alertmanager.url=http://127.0.0.1:9093 silence query` lists them;
+  `silence expire <id>` ends one early. The Alertmanager UI (127.0.0.1:9093, through the SSH
+  tunnel) does the same.
 - **Rotate** a URL (shared by mistake, a new phone): make a new ntfy topic or a new
   Healthchecks check, then redo step 5. No restart.
-- **Healthchecks says down but the site works**: the host is up but alerting is not. Check
-  `docker compose ps` for the monitoring profile, `docker compose logs alertmanager`
-  (`notify` errors name the receiver), the URL files, and `sudo intermission-firewall status`
-  (drops in `container_egress`).
-
-The deploy scripts refuse to run while any `deploy/.env` value still starts with `change-me`
-(the `.env.example` placeholders), so Grafana never starts with the example password.
+- **Healthchecks says down but the site works**: the host is up but alerting is not. Check:
+  ```bash
+  sudo -u deploy -H docker compose -f deploy/compose.yaml --profile monitoring ps
+  sudo -u deploy -H docker compose -f deploy/compose.yaml --profile monitoring logs --tail 50 alertmanager
+  sudo intermission-firewall status | grep -A2 container_egress
+  ```
+  `Notify ... failed` lines name the receiver (the URL itself is logged as `<redacted>`); a
+  missing file shows as `read url_file`. Drops in `container_egress` mean the alerts bridge is
+  not let out (step 3).
 
 ## Rotate the Grafana admin password
 
@@ -116,7 +142,7 @@ The deploy scripts refuse to run while any `deploy/.env` value still starts with
 
 ```bash
 read -rs -p "new Grafana admin password: " pw; echo
-printf '%s' "$pw" | docker compose -f deploy/compose.yaml --profile dashboards exec -T grafana \
+printf '%s' "$pw" | sudo -u deploy -H docker compose -f deploy/compose.yaml --profile dashboards exec -T grafana \
   /usr/share/grafana/bin/grafana cli --homepath /usr/share/grafana \
   admin reset-admin-password --password-from-stdin
 unset pw

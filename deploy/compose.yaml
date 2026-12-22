@@ -15,7 +15,7 @@
 #
 # UIDs/GIDs (fixed; deploy/init-data.sh creates the host directories with matching owners):
 #   10000 recs group (model socket)   10001 recs-api / recs-backup   10002 recs-model
-#   10003 recs-train                  10004 caddy
+#   10003 recs-train                  10004 caddy                      10005 alertmanager
 
 name: intermission
 
@@ -184,13 +184,16 @@ services:
       - --storage.tsdb.path=/prometheus
       - --storage.tsdb.retention.time=30d
       - --web.listen-address=0.0.0.0:9090
+      # Alerts carry links built from it (generatorURL), and Alertmanager forwards them to
+      # ntfy.sh: a compose name, never the host's (check_compose.py).
+      - --web.external-url=http://prometheus:9090
     ports:
       - "127.0.0.1:9090:9090"
     volumes:
       - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - ./alerts:/etc/prometheus/alerts:ro
       - prometheus-data:/prometheus
-    # backend: scrape recs-api. metrics (internal): node-exporter and Grafana.
+    # backend: scrape recs-api. metrics (internal): node-exporter, Alertmanager and Grafana.
     # monitoring: plain bridge, only so the loopback port can be published.
     networks: [backend, metrics, monitoring]
     mem_limit: 1g
@@ -199,17 +202,21 @@ services:
   # Delivers the alerts Prometheus fires: ntfy.sh push to the owner's phone, and the Watchdog
   # heartbeat to Healthchecks.io (deploy/monitoring/alertmanager.yml; runbook monitoring.md,
   # "Alert delivery"). The two URLs are secrets, one file each in data/ops/alerting/
-  # (deploy/init-data.sh), mounted read-only; group 65532 (this container) may read them.
+  # (deploy/init-data.sh), mounted read-only; only group 10005 (this container) may read them.
+  # Its own UID/GID for that reason: node-exporter and Prometheus run as 65532, and
+  # node-exporter mounts the whole data directory.
   alertmanager:
     <<: *hardening
     profiles: [monitoring]
     image: prom/alertmanager:v0.35.1-distroless@sha256:7c19e38c427d0106cb556435547e2802bec1188b0193efadbf20424358f46b3c
-    user: "65532:65532"
+    user: "10005:10005"
     command:
       - --config.file=/etc/alertmanager/alertmanager.yml
       - --storage.path=/alertmanager
       - --web.listen-address=0.0.0.0:9093
       - --cluster.listen-address= # a single instance: no gossip port
+      # Sent to ntfy.sh in every payload: a compose name, never the host's (check_compose.py).
+      - --web.external-url=http://alertmanager:9093
     ports:
       - "127.0.0.1:9093:9093"
     volumes:

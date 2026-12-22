@@ -474,7 +474,7 @@ Every production change is a versioned image deployed by one command, and every 
 
 - Logs: JSON lines from all three services, each with `request_id`, method, route, status, latency and `user_id` where relevant. Never passwords, tokens, cookies or rating payloads. Docker's log rotation caps them at 50 MB per service.
 - Metrics: `recs-api` and `recs-model` expose `/metrics` on internal ports only. Both track request rate, error rate and latency histograms per route. recs-model also reports model version, fold-in latency and artifact load time. recs-api also reports login failures, invite redemptions and model-client errors.
-- Dashboards: an optional `monitoring` compose profile runs Prometheus and Grafana, bound to loopback and reachable only over the tailnet.
+- Dashboards and alerts: an optional `monitoring` compose profile runs Prometheus, node-exporter and Alertmanager (alerts to the owner's phone through ntfy.sh, and a Healthchecks.io heartbeat); a `dashboards` profile adds Grafana. All bound to loopback and reachable only over the tailnet.
 - Uptime: a free external uptime monitor checks the public `/healthz` every 5 minutes.
 - Alerts: site down for 5 minutes; 5xx rate above 1% over 10 minutes; `/api/recommend` p99 above 250 ms over 10 minutes; nightly retrain, export or backup failed; disk above 85%.
 

@@ -90,11 +90,8 @@ jobs:
           promtool check rules /deploy/alerts/intermission.yml
           promtool check config /deploy/monitoring/prometheus.yml
           promtool test rules /deploy/tests/alerts.test.yml
-      - name: Alertmanager config is valid
-        run: >-
-          docker run --rm --network none --entrypoint /bin/amtool -v "$PWD/deploy:/deploy:ro"
-          prom/alertmanager:v0.35.1-distroless@sha256:7c19e38c427d0106cb556435547e2802bec1188b0193efadbf20424358f46b3c
-          check-config /deploy/monitoring/alertmanager.yml
+      - name: Alertmanager config is valid and routes each alert where it should
+        run: deploy/tests/check_alertmanager.sh
 
   images:
     name: images (build, non-root/no-shell, edge)

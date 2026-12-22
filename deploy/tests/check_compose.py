@@ -232,6 +232,22 @@ def check_alerting(variant, cfg):
     if "--cluster.listen-address=" not in cmd:
         fail(variant, "alertmanager: clustering not disabled (--cluster.listen-address=)")
     public_dns(variant, "alertmanager", am)
+    # Only Alertmanager may read the alert URLs in data/ops/alerting (group 10005): no other
+    # service runs with that UID or GID.
+    if str(am.get("user")) != "10005:10005":
+        fail(variant, f"alertmanager: user {am.get('user')!r}, want '10005:10005'")
+    for name, svc in services.items():
+        if name != "alertmanager" and "10005" in str(svc.get("user") or "").split(":"):
+            fail(variant, f"{name}: runs as {svc.get('user')!r}, which can read the alert URLs")
+    # Alert payloads (externalURL, generatorURL) go to ntfy.sh: they name compose services,
+    # never the host, so no host or tailnet name leaves with them.
+    for name, flag in (("alertmanager", "--web.external-url=http://alertmanager:9093"),
+                       ("prometheus", "--web.external-url=http://prometheus:9090")):
+        if name in services and flag not in (services[name].get("command") or []):
+            fail(variant, f"{name}: command lacks {flag}")
+    for name, svc in services.items():
+        if name in ("alertmanager", "prometheus") and svc.get("hostname"):
+            fail(variant, f"{name}: sets hostname {svc['hostname']!r} (it would reach ntfy.sh)")
 
 
 def check_monitoring_networks(variant, cfg):
