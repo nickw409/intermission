@@ -8,7 +8,7 @@
 # no shell), non-root; libgomp is copied in from the builder.
 # Avoid BuildKit-only syntax: the owner's host builds with the classic builder.
 
-FROM ubuntu:noble-20261024.1@sha256:fe81560990fae86dc4743202b2cb4d3df98d0bcf949173cecef15ce1127ef852 AS build
+FROM ubuntu:noble-20261120.1@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391 AS build
 ARG APT_SNAPSHOT=20261101T000000Z
 # snapshot.ubuntu.com is HTTPS-only, so ca-certificates comes first from the image's own
 # (signed) archive sources; everything after that comes from the dated snapshot.
