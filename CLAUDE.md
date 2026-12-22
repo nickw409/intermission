@@ -72,7 +72,8 @@ The site is live (as of 2026-11-12). It went public through Tailscale Funnel on 
     - Pulling doesn't rebuild anything: binaries in its `build/` can lag `main`. Rebuild before borrowing them (for example for the integration tests).
 14. **Branches and merging.** `dev` is the integration branch; `main` is what ships (every push to `main` publishes signed images, and `deploy/release.sh` deploys from `main`).
     - Every PR targets `dev`: `gh pr create --base dev` (the default branch is still `main`, so always pass `--base`). Dependabot's routine updates target `dev` too.
-    - **Into `dev`:** agents may merge once the work is done and its reviews have passed, without waiting for CI. CI still runs on the PR: check its result after merging, and fix anything it finds on `dev` before other work.
+    - **Into `dev`:** agents may merge once the work is done and its reviews have passed, without waiting for CI, and don't wait for it afterwards either: no agent sits watching a run. CI runs on the PR and again on `dev` after the merge. When `ci` or `release` fails on a push to `dev`, `.github/workflows/dev-health.yml` opens an issue labelled `ci-broken` (and closes it once both pass again).
+    - **At the start of every session,** check for one: `gh issue list --label ci-broken --state open`. If one is open, fixing `dev` comes before other work.
     - **Into `main`, only two kinds of PR:**
       - a **promotion**, `dev` → `main` (`gh pr create --base main --head dev`), opened when the owner wants a deploy or asks for one;
       - an **urgent fix** (a security fix, or a broken `main`), from its own branch started at `origin/main`. Dependabot security updates also target `main`.
@@ -119,7 +120,7 @@ docker compose -f deploy/compose.yaml -f deploy/compose.dev.yaml up
 
 - **Data:** use `ml-latest-small` for development and tests. Run ml-32m jobs with release builds only, one at a time, queued in `docs/plans/jobs.md`.
 - **Parallel agents:** each one works in its own git worktree and `build/` dir. Run at most 4 concurrent coding agents on this host (8 cores), with at most 3 of them building C++.
-- **Reviews:** a task is done when its gates pass locally and in CI (for a PR into `dev`, CI may finish after the merge: rule 14). Each task gets a `code-reviewer` pass and a `test-validator` pass on its gate tests. `security-auditor` reviews the auth, API, model-service and deploy work.
+- **Reviews:** a task is done when its gates pass locally and in CI (for a PR into `dev`, CI may finish after the merge, and a failure shows up as a `ci-broken` issue: rule 14). Each task gets a `code-reviewer` pass and a `test-validator` pass on its gate tests. `security-auditor` reviews the auth, API, model-service and deploy work.
 - **Doc naming:** kebab-case under `docs/`; date-prefixed plans (`YYYY-MM-DD-name.md`); numbered ADRs (`docs/adr/0001-name.md`). No spaces or non-ASCII characters in filenames.
 - **Commits:** do not mention Claude, AI or any assistant, and add no Co-authored-by trailers.
 - **Owner-only actions:** Tailscale Funnel setup, the TMDB API key, the GitHub remote, switching `signup_mode` to `open`. Prepare runbooks for these; don't run them.
