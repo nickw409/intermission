@@ -1,23 +1,30 @@
 version: 2
+# Routine version updates go to the dev integration branch (CLAUDE.md rule 14). Security updates
+# always target the default branch, main, so they can ship without waiting for a promotion.
 updates:
   - package-ecosystem: github-actions
     directory: /
     schedule: { interval: weekly }
+    target-branch: dev
   - package-ecosystem: gomod
     directory: /api
     schedule: { interval: weekly }
+    target-branch: dev
   - package-ecosystem: npm
     directory: /web
     schedule: { interval: weekly }
+    target-branch: dev
   - package-ecosystem: npm
     directory: /tools/contracts
     schedule: { interval: weekly }
+    target-branch: dev
   # Deploy images: base images in deploy/docker/*.Dockerfile (tag@digest pins), the
   # monitoring images in deploy/compose.yaml, and the recs-backup tool's Go modules.
   # Ubuntu APT_SNAPSHOT dates are bumped by hand: deploy/runbooks/dependency-updates.md.
   - package-ecosystem: docker
     directory: /deploy/docker
     schedule: { interval: weekly }
+    target-branch: dev
     # Node stays on an LTS line. Moving to the next LTS major is done by hand, together
     # with node-version in the workflows and "engines" in web/package.json.
     ignore:
@@ -26,6 +33,8 @@ updates:
   - package-ecosystem: docker-compose
     directory: /deploy
     schedule: { interval: weekly }
+    target-branch: dev
   - package-ecosystem: gomod
     directory: /deploy/tools/recs-backup
     schedule: { interval: weekly }
+    target-branch: dev
