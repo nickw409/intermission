@@ -12,7 +12,11 @@ FROM ubuntu:noble-20261024.1@sha256:fe81560990fae86dc4743202b2cb4d3df98d0bcf9491
 ARG APT_SNAPSHOT=20261101T000000Z
 # snapshot.ubuntu.com is HTTPS-only, so ca-certificates comes first from the image's own
 # (signed) archive sources; everything after that comes from the dated snapshot.
-RUN apt-get update -q \
+# The snapshot service has had hours of intermittent 500/503s and slow responses (2026-12-10),
+# so apt retries each failed download, with backoff, before the build gives up.
+RUN printf '%s\n' 'Acquire::Retries "8";' 'Acquire::http::Timeout "60";' 'Acquire::https::Timeout "60";' \
+        > /etc/apt/apt.conf.d/80-retries \
+ && apt-get update -q \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends ca-certificates \
  && apt-get update -q --snapshot "${APT_SNAPSHOT}" \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends --snapshot "${APT_SNAPSHOT}" \
