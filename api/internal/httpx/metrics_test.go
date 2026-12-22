@@ -25,6 +25,9 @@ func scrape(t *testing.T, h http.Handler) string {
 	if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/plain") {
 		t.Fatalf("Content-Type = %q, want the Prometheus text format", ct)
 	}
+	if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("Cache-Control = %q, want no-store", cc)
+	}
 	return rec.Body.String()
 }
 
@@ -109,8 +112,10 @@ func TestMetricsEndpointCountsRequestsByRouteAndCode(t *testing.T) {
 			t.Errorf("%s = %v, want %v", k, got[k], v)
 		}
 	}
-	if _, ok := got[`recs_api_http_request_duration_seconds_bucket{route="GET /api/recommend",le="0.25"}`]; !ok {
-		t.Errorf("no le=\"0.25\" bucket (RecommendP99High's threshold)")
+	// The handler returns at once, so all three land at or under 250 ms: this pins the unit
+	// (seconds; milliseconds or microseconds would put them in +Inf and fire RecommendP99High).
+	if v := got[`recs_api_http_request_duration_seconds_bucket{route="GET /api/recommend",le="0.25"}`]; v != 3 {
+		t.Errorf("le=\"0.25\" bucket = %v, want 3 (RecommendP99High's threshold; durations in seconds)", v)
 	}
 	// Each request is observed once: per route, the counter total equals the histogram count.
 	for k, v := range got {
@@ -172,5 +177,25 @@ func TestRegisterServesDefaultMetrics(t *testing.T) {
 	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/api/nope", nil))
 	if got := samples(t, scrape(t, h)); got[`recs_api_http_requests_total{code="404",route="unmatched"}`] < 1 {
 		t.Fatal("Register/Wrap do not share the default registry")
+	}
+}
+
+// A request aborted with http.ErrAbortHandler (the handler gave up on the
+// connection) is re-panicked for net/http and neither logged nor counted.
+func TestMetricsSkipAbortedRequests(t *testing.T) {
+	m := newMetrics()
+	h := newMetricsServer(t, m, func(mux *http.ServeMux) {
+		mux.HandleFunc("GET /api/abort", func(w http.ResponseWriter, r *http.Request) { panic(http.ErrAbortHandler) })
+	})
+	func() {
+		defer func() {
+			if v := recover(); v != http.ErrAbortHandler {
+				t.Fatalf("recovered %v, want http.ErrAbortHandler re-panicked", v)
+			}
+		}()
+		h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/api/abort", nil))
+	}()
+	if body := scrape(t, h); strings.Contains(body, "/api/abort") {
+		t.Errorf("an aborted request was counted:\n%s", body)
 	}
 }
