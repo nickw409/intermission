@@ -24,7 +24,7 @@ RUN chmod -R a+rX dist && chmod 0644 /out/Caddyfile
 
 FROM caddy:2.11.9@sha256:ba5419d52b77fc3e52d78418342ed27f009d9d36dbae790d12a5dfbbde1b4ab7 AS caddy
 
-FROM gcr.io/distroless/static-debian13:nonroot@sha256:aafe993665bf6200db38a02c11a9351e782a84b6a45e7f33b6695638c88e3931
+FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
 ARG GIT_SHA=unknown
 LABEL org.opencontainers.image.title="intermission-web" \
       org.opencontainers.image.source="https://github.com/nickw409/intermission" \
