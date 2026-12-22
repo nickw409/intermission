@@ -3,9 +3,9 @@
 # On every push to main: build all five images tagged with the short SHA
 # (intermission-{api,model,train,web,backup}:<sha>), run the image and edge gates against
 # them, and keep the image set as a workflow artifact for 7 days.
-# On every push to dev and every pull request: the same gates, without the artifact. Both jobs are required checks on
-# main, so the workflow must run on every PR (a path filter would leave them pending forever);
-# the images are built from all of the code, not just deploy/.
+# On every push to dev and every pull request: the same gates, without the artifact. Both jobs
+# are required checks on main, so the workflow must run on every PR (a path filter would leave
+# them pending forever); the images are built from all of the code, not just deploy/.
 #
 # Publishing (#97), push to main only, after both gates pass:
 #   publish  builds the set natively on amd64 and on arm64 (production is a Raspberry Pi 4),
@@ -33,10 +33,11 @@ on:
 permissions:
   contents: read
 concurrency:
-  # Pushes get one group per commit, so no main run is ever cancelled or dropped from the queue
-  # (each commit gets its gates and its published image set). PR runs share a group per ref and
+  # Pushes get one group per branch and commit, so no main or dev run is ever cancelled or
+  # dropped from the queue (each commit gets its gates and, on main, its published image set),
+  # and a commit pushed to both branches gets a run on each. PR runs share a group per ref and
   # superseded ones are cancelled.
-  group: release-${{ github.event_name == 'push' && github.sha || github.ref }}
+  group: release-${{ github.event_name == 'push' && format('{0}-{1}', github.ref, github.sha) || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:

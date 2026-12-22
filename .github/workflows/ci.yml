@@ -10,9 +10,10 @@ on:
 permissions:
   contents: read
 concurrency:
-  # Pushes (main, dev) get one group per commit and are never cancelled: a cancelled run on dev
-  # would hide its failure, and quick merges could cancel every run. PRs cancel superseded runs.
-  group: ci-${{ github.event_name == 'push' && github.sha || github.ref }}
+  # Pushes (main, dev) get one group per branch and commit and are never cancelled: a cancelled
+  # run on dev would hide its failure, and quick merges could cancel every run. PRs cancel
+  # superseded runs.
+  group: ci-${{ github.event_name == 'push' && format('{0}-{1}', github.ref, github.sha) || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:

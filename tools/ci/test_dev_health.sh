@@ -16,7 +16,8 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 mkdir "$tmp/bin"
 
-# The stub. ISSUES: JSON array of open ci-broken issues. RUNS_<file>: JSON array of runs, newest
+# The stub. ISSUES: JSON array of open ci-broken issues; ISSUE_LOCKED: whether they are locked
+# (default false); LOCK_FAIL=1 makes `issue lock` fail. RUNS_<file>: JSON array of runs, newest
 # first (file with . replaced by _). Every call is appended to $LOG, one line each.
 cat >"$tmp/bin/gh" <<'STUB'
 #!/usr/bin/env bash
@@ -37,9 +38,14 @@ case "$1 $2" in
 	need "--label ci-broken"; need "--state open"
 	jq -r "$q" <<<"${ISSUES:-[]}" ;;
 "run list")
-	need "--branch dev"; need "--event push"; [[ -n $wf ]] || need "--workflow"
+	need "--branch dev"; need "--event push"; need "--limit 20"; need "--json status,conclusion,url,headSha"
+	[[ -n $wf ]] || need "--workflow"
 	var="RUNS_${wf//./_}"
 	jq -r "$q" <<<"${!var:-[]}" ;;
+"issue view")
+	need "--json locked"
+	jq -r "$q" <<<"{\"locked\":${ISSUE_LOCKED:-false}}" ;;
+"issue lock") if [[ ${LOCK_FAIL:-0} == 1 ]]; then exit 1; fi ;;
 "issue create") echo "https://github.com/o/r/issues/77" ;;
 *) ;;
 esac
@@ -59,6 +65,14 @@ run() {
 	if ((rc != 0)); then bad "script exited $rc: $(cat "$tmp/out")"; fi
 	return 0
 }
+# run_fail [VAR=VALUE...]: like run, but the script must exit non-zero.
+run_fail() {
+	: >"$tmp/log"
+	if env PATH="$tmp/bin:$PATH" LOG="$tmp/log" EVENT=schedule "$@" "$here/dev-health.sh" >"$tmp/out" 2>&1; then
+		bad "script exited 0, want a failure: $(cat "$tmp/out")"
+	fi
+	return 0
+}
 calls() { cat "$tmp/log"; }
 wrote() { grep -Eq "^gh (issue (create|comment|close|lock)|label create)" <<<"$(calls)"; }
 
@@ -74,6 +88,7 @@ skipped="$(run_json skipped https://x/ci/3 ccc)"
 running="$(run_json "" https://x/ci/3 ccc in_progress)"
 neutral="$(run_json neutral https://x/ci/3 ccc)"
 open42='[{"number":42},{"number":41}]'
+locked=ISSUE_LOCKED=true
 
 echo "== red, no open issue: label ensured, issue opened and locked"
 run RUNS_ci_yml="[$ci_red]" RUNS_release_yml="[$rel_green]"
@@ -94,14 +109,14 @@ run EVENT=workflow_run CONCLUSION=success RUN_URL=https://x/ci/2 RUNS_ci_yml="[$
 grep -q 'issue create' <<<"$(calls)" && ok "issue opened from a success event" || bad "not opened: $(calls)"
 
 echo "== red, issue open: the failing run's own event comments; other events do not"
-run EVENT=workflow_run CONCLUSION=failure RUN_URL=https://x/ci/2 ISSUES="$open42" RUNS_ci_yml="[$ci_red]" RUNS_release_yml="[$rel_green]"
+run "$locked" EVENT=workflow_run CONCLUSION=failure RUN_URL=https://x/ci/2 ISSUES="$open42" RUNS_ci_yml="[$ci_red]" RUNS_release_yml="[$rel_green]"
 grep -q '^gh issue comment 42 ' <<<"$(calls)" && ok "commented on #42 (the first open issue)" || bad "no comment: $(calls)"
 grep -q 'issue create' <<<"$(calls)" && bad "created a second issue" || ok "no second issue"
-run ISSUES="$open42" RUNS_ci_yml="[$ci_red]" RUNS_release_yml="[$rel_green]"
+run "$locked" ISSUES="$open42" RUNS_ci_yml="[$ci_red]" RUNS_release_yml="[$rel_green]"
 wrote && bad "the hourly run wrote: $(calls)" || ok "hourly run: no comment"
-run EVENT=workflow_run CONCLUSION=success RUN_URL=https://x/rel/2 ISSUES="$open42" RUNS_ci_yml="[$ci_red]" RUNS_release_yml="[$rel_green]"
+run "$locked" EVENT=workflow_run CONCLUSION=success RUN_URL=https://x/rel/2 ISSUES="$open42" RUNS_ci_yml="[$ci_red]" RUNS_release_yml="[$rel_green]"
 wrote && bad "a success event commented: $(calls)" || ok "success event: no comment"
-run EVENT=workflow_run CONCLUSION=failure RUN_URL=https://x/ci/1 ISSUES="$open42" RUNS_ci_yml="[$ci_green,$ci_red_old]" RUNS_release_yml="[$rel_red]"
+run "$locked" EVENT=workflow_run CONCLUSION=failure RUN_URL=https://x/ci/1 ISSUES="$open42" RUNS_ci_yml="[$ci_green,$ci_red_old]" RUNS_release_yml="[$rel_red]"
 wrote && bad "a superseded failure commented: $(calls)" || ok "superseded failure event: no comment"
 
 echo "== a late failure from an older commit does not count"
@@ -117,18 +132,40 @@ run RUNS_ci_yml="[$ci_green]" RUNS_release_yml="[$rel_green]"
 wrote && bad "wrote while green with no issue: $(calls)" || ok "nothing written"
 
 echo "== cancelled, skipped and running runs are passed over"
-run ISSUES="$open42" RUNS_ci_yml="[$cancelled,$skipped,$running,$ci_green]" RUNS_release_yml="[$rel_green]"
-grep -q '^gh issue close 42 ' <<<"$(calls)" && ok "judged by the newest finished run" || bad "not closed: $(calls)"
+run ISSUES="$open42" RUNS_ci_yml="[$cancelled,$skipped,$ci_green]" RUNS_release_yml="[$rel_green]"
+grep -q '^gh issue close 42 ' <<<"$(calls)" && ok "cancelled and skipped runs passed over" || bad "not closed: $(calls)"
 run RUNS_ci_yml="[$cancelled,$ci_red]" RUNS_release_yml="[$rel_green]"
 grep -q 'issue create' <<<"$(calls)" && ok "a red run behind a cancelled one still counts" || bad "missed: $(calls)"
 
 echo "== nothing conclusive: the issue is left as it is"
 for fixture in "[$running]" "[]" "[$neutral]" "[$(run_json action_required https://x/ci/3 ccc)]"; do
-	run ISSUES="$open42" RUNS_ci_yml="$fixture" RUNS_release_yml="[$rel_green]"
+	run "$locked" ISSUES="$open42" RUNS_ci_yml="$fixture" RUNS_release_yml="[$rel_green]"
 	wrote && bad "wrote for ci=$fixture: $(calls)" || ok "left open for ci=${fixture:0:40}"
 	run RUNS_ci_yml="$fixture" RUNS_release_yml="[$rel_green]"
 	wrote && bad "opened for ci=$fixture: $(calls)" || ok "none opened for ci=${fixture:0:40}"
 done
+
+echo "== a re-run of the red run (in progress again) does not close the issue"
+rerun="$(run_json "" https://x/ci/2 bbb in_progress)"
+run "$locked" ISSUES="$open42" RUNS_ci_yml="[$rerun,$(run_json success https://x/ci/1 aaa)]" RUNS_release_yml="[$rel_green]"
+wrote && bad "acted during the re-run: $(calls)" || ok "issue left open while the re-run runs"
+run "$locked" EVENT=workflow_run CONCLUSION=failure RUN_URL=https://x/ci/2 ISSUES="$open42" RUNS_ci_yml="[$ci_red,$(run_json success https://x/ci/1 aaa)]" RUNS_release_yml="[$rel_green]"
+grep -q '^gh issue comment 42 ' <<<"$(calls)" && ok "the re-run failing again comments on the same issue" || bad "no comment: $(calls)"
+
+echo "== an open issue that is not locked gets locked"
+run ISSUES="$open42" RUNS_ci_yml="[$ci_red]" RUNS_release_yml="[$rel_green]"
+grep -q '^gh issue lock 42$' <<<"$(calls)" && ok "locked #42 (still red)" || bad "not locked: $(calls)"
+grep -q 'issue comment' <<<"$(calls)" && bad "the hourly run commented" || ok "and no comment"
+run ISSUES="$open42" RUNS_ci_yml="[$running]" RUNS_release_yml="[$rel_green]"
+grep -q '^gh issue lock 42$' <<<"$(calls)" && ok "locked #42 (inconclusive)" || bad "not locked: $(calls)"
+run "$locked" ISSUES="$open42" RUNS_ci_yml="[$ci_red]" RUNS_release_yml="[$rel_green]"
+grep -q 'issue lock' <<<"$(calls)" && bad "locked an issue already locked" || ok "an already locked issue is left alone"
+
+echo "== a lock that fails on create is retried by the next run"
+run_fail LOCK_FAIL=1 RUNS_ci_yml="[$ci_red]" RUNS_release_yml="[$rel_green]"
+grep -q '^gh issue create ' <<<"$(calls)" && ok "issue created, then the lock failed (exit non-zero)" || bad "calls: $(calls)"
+run ISSUES='[{"number":77}]' RUNS_ci_yml="[$ci_red]" RUNS_release_yml="[$rel_green]"
+grep -q '^gh issue lock 77$' <<<"$(calls)" && ok "next run locks #77" || bad "not locked: $(calls)"
 
 echo "== missing input: refused"
 for env_args in "EVENT=" "EVENT=workflow_run RUN_URL=https://x/ci/2" "EVENT=workflow_run CONCLUSION=failure"; do
