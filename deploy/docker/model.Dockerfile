@@ -38,7 +38,7 @@ RUN cmake --preset release -DRECS_BUILD_TESTS=OFF -DRECS_GIT_SHA="${GIT_SHA}" \
  && cp -L "$(g++ -print-file-name=libgomp.so.1)" /out/lib/libgomp.so.1 \
  && chown 10002:10000 /out/root/run/recs && chmod 0750 /out/root/run/recs
 
-FROM gcr.io/distroless/cc-debian13:nonroot@sha256:cb87acc574abe719b6e5c547384defa2f7b1f24af9605d3f618cf852495d8be2
+FROM gcr.io/distroless/cc-debian13:nonroot@sha256:147226966a55b5d45e282d5c504872f2b0abcc2ef2a3a7eba44f8e175f872bdd
 ARG GIT_SHA=unknown
 LABEL org.opencontainers.image.title="intermission-model" \
       org.opencontainers.image.source="https://github.com/nickw409/intermission" \
