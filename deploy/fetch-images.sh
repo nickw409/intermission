@@ -16,6 +16,8 @@
 #
 # Exit codes (nothing is tagged on any failure; the pulled GHCR references are removed again):
 #   0  all five verified and tagged
+#   1  error: no permission to reach the Docker daemon (not the deploy user), an unknown commit,
+#      or a failed tag. release.sh stops; a local build could not do better.
 #   2  not available: an image is not published (yet), the package is not public, or the
 #      registry cannot be reached. release.sh builds locally instead (deploy/build.sh).
 #   3  REFUSED: an image is there but fails verification (unsigned, another signer or commit,
@@ -54,8 +56,9 @@ for name in "${IMAGES[@]}"; do
     printf '%s\n' "$pull_out" | tail -n 2 >&2
     cleanup_pulled
     # Not a registry problem: a local build could not reach Docker either, so stop (exit 1).
-    [[ "$pull_out" == *"permission denied"*"docker"* ]] \
-      && die "cannot reach the Docker daemon (permission denied): run this as the deploy user, or another member of the docker group"
+    if docker_denied "$pull_out"; then
+      die "cannot reach the Docker daemon (permission denied): run this as the deploy user, or another member of the docker group"
+    fi
     log "no published image $ref (not published yet, the package is not public, or no network)"
     exit 2
   fi

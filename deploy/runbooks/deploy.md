@@ -4,9 +4,15 @@ Every production change is one image set, tagged with a short git SHA, deployed 
 Commands run from the repo root on the host, as the deploy user (a member of the `docker` group).
 `release.sh` can also be started from an admin account outside that group: when Docker refuses it
 with "permission denied", it re-runs the same command as the deploy user through `sudo -u deploy`
-(asking for your sudo password; `RECS_DEPLOY_USER` names another deploy user). `sudo` resets the
-environment, so pass any `RECS_*` override as the deploy user yourself
-(`sudo -u deploy -H env RELEASE_LOCK_WAIT=600 deploy/release.sh`).
+(asking for your sudo password). Don't start it with `sudo` yourself: as root it reaches Docker
+directly, runs as root and leaves root-owned files (`deploy/.env`, `deploy/history`) that the
+deploy user's jobs can no longer read.
+
+`sudo` resets the environment, so overrides (`RECS_*`, `RELEASE_LOCK_WAIT`, `DOCKER_HOST`) do not
+reach the re-run; with `DOCKER_HOST` or `DOCKER_CONTEXT` set it stops instead of switching. Pass
+overrides as the deploy user yourself, from the repo root:
+`sudo -u deploy -H env RELEASE_LOCK_WAIT=600 deploy/release.sh`. `RECS_DEPLOY_USER` names a deploy
+user other than `deploy`; it must exist, be in the `docker` group and not be root.
 
 ## Routine deploy
 
@@ -86,12 +92,12 @@ keyless signing. The packages are public, so the host needs **no GitHub credenti
    trigger `push`, built from exactly `<sha>`, logged in Rekor,
 4. tags all five `intermission-<name>:<sha>` only when every one verifies.
 
-On any failure nothing is tagged and the pulled references are removed. Two kinds of failure are
-handled differently:
+On any failure nothing is tagged and the pulled references are removed. Failures are
+handled by kind:
 
 | `fetch-images.sh` exit | Meaning | `release.sh` |
 |---|---|---|
-| 1, error | No permission to reach the Docker daemon (not the deploy user, or not in the `docker` group), or another unexpected failure | **Stops**, no local build (it could not reach Docker either) |
+| 1, error | No permission to reach the Docker daemon (not the deploy user, or not in the `docker` group), an unknown commit, or another unexpected failure | **Stops**, no local build |
 | 2, not available | Not published (yet), a package not public, the pull output had no single digest, or no network | Builds locally with `build.sh` |
 | 3, **REFUSED** | Published images that fail verification: unsigned, another signer or commit, tampered | **Stops** before any change, writes `image_verify` status 1, which fires **ImageVerifyRefused** (`page`) |
 

@@ -206,4 +206,16 @@ if [[ $fails -gt 0 ]]; then
   echo "$fails check(s) failed" >&2
   exit 1
 fi
+echo "== release.sh without Docker access: re-runs itself as the deploy user, before anything else"
+mkdir -p "$tmp/denied"
+printf '#!/usr/bin/env bash\necho "permission denied while trying to connect to the docker API at unix:///var/run/docker.sock" >&2\nexit 1\n' > "$tmp/denied/docker"
+printf '#!/usr/bin/env bash\n{ printf "sudo"; printf " [%%s]" "$@"; echo; } >> "$STUB_LOG"\n' > "$tmp/denied/sudo"
+printf '#!/usr/bin/env bash\ncase "$*" in -un) echo admin ;; "-u -- deploy") echo 1001 ;; "-nG -- deploy") echo "deploy docker" ;; *) exit 1 ;; esac\n' > "$tmp/denied/id"
+chmod +x "$tmp/denied/docker" "$tmp/denied/sudo" "$tmp/denied/id"
+deploy_dir="$(cd "$tmp/repo/deploy" && pwd -P)"
+rel "$(c 3)" --no-rollback "$(c 4)" -- PATH="$tmp/denied:$tmp/bin:$PATH"
+[[ $rc -eq 0 ]] && grep -qxF "sudo [-u] [deploy] [-H] [--] [$deploy_dir/release.sh] [--no-rollback] [$(c 4)]" "$tmp/log" \
+  && ok "sudo -u deploy with its own path and arguments" || bad "re-run: rc=$rc log=$(cat "$tmp/log") out=$out"
+[[ "$(called fetch)" -eq 0 && "$(called build)" -eq 0 ]] && ok "nothing fetched or built first" || bad "acted before re-running: $(cat "$tmp/log")"
+
 echo "PASS: release.sh latest green"

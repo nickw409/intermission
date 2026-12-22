@@ -27,6 +27,7 @@ reg="ghcr.io/nickw409"
 # Stub docker: records every call in $STUB_LOG, one line each.
 #   STUB_PULL_FAIL=<name>       `docker pull` of that image fails
 #   STUB_PULL_DENIED=1          every `docker pull` fails: no permission to reach the daemon
+#   STUB_PULL_REG_DENIED=1      every `docker pull` fails: the registry denies access (private)
 #   STUB_NO_DIGEST=<name>       its pull output has no Digest line
 #   STUB_TWO_DIGESTS=<name>     its pull output has two Digest lines
 #   STUB_VERIFY_FAIL=<name>     cosign verify of that image fails (unsigned / tampered)
@@ -40,7 +41,8 @@ is() { [[ -n "${!1:-}" && "$2" == *"intermission-${!1}"[:@]* ]]; }
 case "$1" in
   pull)
     ref="${*: -1}"; repo="${ref%:*}"; name="${repo##*/intermission-}"
-    [[ -n "${STUB_PULL_DENIED:-}" ]] && { echo "permission denied while trying to connect to the docker API at unix:///var/run/docker.sock"; exit 1; }
+    [[ -n "${STUB_PULL_DENIED:-}" ]] && { echo "permission denied while trying to connect to the docker API at unix:///var/run/docker.sock" >&2; exit 1; }
+    [[ -n "${STUB_PULL_REG_DENIED:-}" ]] && { echo "Error response from daemon: denied: requested access to the resource is denied" >&2; exit 1; }
     is STUB_PULL_FAIL "$ref" && { echo "Error response from daemon: manifest unknown"; exit 1; }
     echo "$name: Pulling from nickw409/intermission-$name"
     is STUB_NO_DIGEST "$ref" || echo "Digest: $(digest_of "$name")"
@@ -134,6 +136,12 @@ run_fetch STUB_PULL_DENIED=1
 grep -q 'docker group' <<<"$out" && ok "names the docker group" || bad "no docker-group hint: $out"
 grep -q 'no published image' <<<"$out" && bad "misreported as not published: $out" || ok "not reported as unpublished"
 [[ "$(tags_made)" -eq 0 ]] && ok "no tags" || bad "$(tags_made) tags made"
+
+echo "== registry denies access (private package): still 'not available' (exit 2)"
+run_fetch STUB_PULL_REG_DENIED=1
+[[ $rc -eq 2 ]] && ok "exit 2" || bad "exit $rc"
+grep -q 'no published image' <<<"$out" && ok "reported as not published" || bad "message: $out"
+grep -q 'docker group' <<<"$out" && bad "misreported as a Docker permission problem: $out" || ok "no docker-group hint"
 
 echo "== pull output without exactly one digest: not trusted"
 for v in STUB_NO_DIGEST STUB_TWO_DIGESTS; do
