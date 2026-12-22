@@ -119,7 +119,7 @@ else
   docker run --rm --network none --user "$(id -u):$(id -g)" \
     -e GOCACHE=/tmp/gocache -e GOPATH=/tmp/gopath -e GOTOOLCHAIN=local \
     -v "$here:/src:ro" -v "$STACK_DIR:/out" -w /src \
-    golang:1.27.4-trixie@sha256:b54b2639de8c1bfe538ec5ffc45f29b1932235ac5f6d63c059853646677112d9 \
+    golang:1.27.5-trixie@sha256:9e90ede802d84ae4c908cea5ebd9751386bd5c925d94e51c45b38844341e4e50 \
     go build -buildvcs=false -o /out/recs-load .
 fi
 # Between setup and measurement: report the host state; with WAIT_QUIET=1, first wait until no
