@@ -18,6 +18,109 @@ tests:
             exp_annotations:
               summary: Heartbeat for the alert pipeline; it should always be firing
               runbook: deploy/runbooks/monitoring.md
+  # High5xxRate (> 1% of responses are 5xx, for 10 minutes): 1.2% pages, not before the 10
+  # minutes are up; 0.9% does not; neither does a flood of 4xx. Series names and labels are the
+  # ones recs-api serves (api/internal/httpx/metrics.go).
+  - interval: 1m
+    input_series:
+      - series: 'recs_api_http_requests_total{code="200",route="GET /api/recommend"}'
+        values: '0+988x40'
+      - series: 'recs_api_http_requests_total{code="503",route="GET /api/recommend"}'
+        values: '0+12x40'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: High5xxRate
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: High5xxRate
+        exp_alerts:
+          - exp_labels: { severity: page }
+            exp_annotations:
+              summary: More than 1% of recs-api responses are 5xx (10-minute window)
+              runbook: deploy/runbooks/rollback.md
+  - interval: 1m
+    input_series:
+      - series: 'recs_api_http_requests_total{code="200",route="GET /api/recommend"}'
+        values: '0+991x40'
+      - series: 'recs_api_http_requests_total{code="500",route="GET /api/recommend"}'
+        values: '0+9x40'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: High5xxRate
+        exp_alerts: []
+  # 4xx are the client's doing (401, 404, 429): 30% of them and no 5xx must not page.
+  - interval: 1m
+    input_series:
+      - series: 'recs_api_http_requests_total{code="200",route="GET /api/recommend"}'
+        values: '0+700x40'
+      - series: 'recs_api_http_requests_total{code="404",route="GET /api/recommend"}'
+        values: '0+150x40'
+      - series: 'recs_api_http_requests_total{code="429",route="GET /api/recommend"}'
+        values: '0+150x40'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: High5xxRate
+        exp_alerts: []
+
+  # RecommendP99High (p99 of /api/recommend > 250 ms, for 10 minutes). Buckets as recs-api
+  # serves them; histogram_quantile interpolates inside a bucket.
+  # Fires: per minute 989 requests <= 250 ms and 11 in (250, 500] ms: p99 ~ 273 ms, while p50
+  # is ~ 176 ms (so the rule must use the 0.99 quantile).
+  - interval: 1m
+    input_series:
+      - series: 'recs_api_http_request_duration_seconds_bucket{route="GET /api/recommend",le="0.1"}'
+        values: '0x40'
+      - series: 'recs_api_http_request_duration_seconds_bucket{route="GET /api/recommend",le="0.25"}'
+        values: '0+989x40'
+      - series: 'recs_api_http_request_duration_seconds_bucket{route="GET /api/recommend",le="0.5"}'
+        values: '0+1000x40'
+      - series: 'recs_api_http_request_duration_seconds_bucket{route="GET /api/recommend",le="+Inf"}'
+        values: '0+1000x40'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: RecommendP99High
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: RecommendP99High
+        exp_alerts:
+          - exp_labels: { severity: warn }
+            exp_annotations:
+              summary: /api/recommend p99 latency above 250 ms (10-minute window)
+  # Quiet: every request in (100, 250] ms: p99 ~ 248.5 ms, just under the threshold.
+  - interval: 1m
+    input_series:
+      - series: 'recs_api_http_request_duration_seconds_bucket{route="GET /api/recommend",le="0.1"}'
+        values: '0x40'
+      - series: 'recs_api_http_request_duration_seconds_bucket{route="GET /api/recommend",le="0.25"}'
+        values: '0+1000x40'
+      - series: 'recs_api_http_request_duration_seconds_bucket{route="GET /api/recommend",le="0.5"}'
+        values: '0+1000x40'
+      - series: 'recs_api_http_request_duration_seconds_bucket{route="GET /api/recommend",le="+Inf"}'
+        values: '0+1000x40'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: RecommendP99High
+        exp_alerts: []
+  # The compare endpoint runs every model per request and is slower by design: its latency
+  # alone must not fire the /api/recommend alert.
+  - interval: 1m
+    input_series:
+      - series: 'recs_api_http_request_duration_seconds_bucket{route="GET /api/recommend",le="0.25"}'
+        values: '0+10x40'
+      - series: 'recs_api_http_request_duration_seconds_bucket{route="GET /api/recommend",le="0.5"}'
+        values: '0+10x40'
+      - series: 'recs_api_http_request_duration_seconds_bucket{route="GET /api/recommend",le="+Inf"}'
+        values: '0+10x40'
+      - series: 'recs_api_http_request_duration_seconds_bucket{route="GET /api/recommend/compare",le="0.25"}'
+        values: '0x40'
+      - series: 'recs_api_http_request_duration_seconds_bucket{route="GET /api/recommend/compare",le="0.5"}'
+        values: '0+50x40'
+      - series: 'recs_api_http_request_duration_seconds_bucket{route="GET /api/recommend/compare",le="+Inf"}'
+        values: '0+50x40'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: RecommendP99High
+        exp_alerts: []
 
   # A failed restore drill fires JobFailed; a failed nightly step does too; ok steps don't.
   - interval: 1m

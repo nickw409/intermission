@@ -97,8 +97,12 @@ grep -qi '<div id="root"\|<!doctype html' "$scratch/b" && pass "serves index.htm
 echo "== SPA fallback and internal paths"
 code="$(get /evaluation/some-client-route)"
 [[ "$code" == 200 ]] && grep -qi '<!doctype html' "$scratch/b" && pass "client route falls back to index.html" || fail "client route returned $code"
-for p in /metrics /metrics/x /debug/pprof/ /debug/vars; do
-  code="$(get "$p")"
+# Spellings Caddy must normalise to the same blocked path (case, doubled slash, percent-encoding,
+# dot segments, including ones that start under the proxied /api/ and /healthz). --path-as-is
+# sends them unchanged, so it is Caddy's 404 and not curl's cleanup or recs-api's.
+for p in /metrics /metrics/x /debug/pprof/ /debug/vars /METRICS //metrics /%6detrics \
+  /api/../metrics /api/%2e%2e/metrics /healthz/../metrics; do
+  code="$(get "$p" --path-as-is)"
   [[ "$code" == 404 ]] && pass "$p -> 404" || fail "$p returned $code"
   [[ -n "$(hdr "$scratch/h" Content-Security-Policy)" ]] || fail "$p response lacks security headers"
 done

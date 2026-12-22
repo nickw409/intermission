@@ -157,7 +157,7 @@ monitoring volume is restored from somewhere else.
 
 | Target | What | Alerts |
 | --- | --- | --- |
-| `api:8081/metrics` (internal network) | request rate/errors/latency per route, login failures, model-client errors | `SiteDown`, `High5xxRate`, `RecommendP99High` |
+| `api:8081/metrics` (internal network) | requests by route and status, latency histogram per route, Go runtime and process memory | `SiteDown`, `High5xxRate`, `RecommendP99High` |
 | `node-exporter:9100` (internal `metrics` network) | the data filesystem (only `data/` is mounted); `data/ops/textfile/*.prom` from the nightly jobs, the drill and `release.sh` | `DiskAbove85Percent`, `JobFailed`, `NightlyJobStale`, `RestoreDrillStale`, `RetrainRequired`, `RetrainRecommended`, `ImageVerifyRefused` |
 
 Rules: `deploy/alerts/intermission.yml`, checked in CI with `promtool check rules` and
@@ -178,6 +178,3 @@ created under `data/` after node-exporter starts are not seen until it restarts.
 - **recs-model metrics.** recs-model listens only on its Unix socket and has no network
   (`network_mode: none`), so Prometheus cannot scrape it. Options: a loopback/internal metrics
   listener in recs-model, or recs-api relaying the model's `/metrics`.
-- **recs-api metric names.** The rules assume `recs_api_http_requests_total{route,code}` and
-  the histogram `recs_api_http_request_duration_seconds{route}`; adjust the rules if recs-api
-  uses different names.
