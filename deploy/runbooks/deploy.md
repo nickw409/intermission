@@ -37,7 +37,9 @@ local-build fallback. It stops, deploying nothing:
 - if no commit in the window qualifies,
 - if the commit it found is not newer than the running `TAG` (older, or on another line of
   history), or the running `TAG` is not a commit in this clone (`git fetch`): a rollback names
-  its SHA,
+  its SHA. The `.env.example` placeholder `TAG=0000000` is not refused: it means nothing is
+  deployed yet, unless `deploy/history` lists a deploy (then `deploy/.env` was re-created on a
+  running host: set `TAG` to the SHA the error names),
 - if the commit's images are not in the registry, or fail verification.
 
 Images already loaded on the host under that SHA (from an earlier release, a named-SHA local build
@@ -58,7 +60,8 @@ applies when nothing is published.
 2. runs the new image's `recs-model --check` against the artifact `CURRENT` points at (see
    "Retrain detection" below) and **stops, changing nothing,** if it would not load or the check
    cannot run,
-3. writes `TAG=<sha>` to `deploy/.env`,
+3. writes `TAG=<sha>` to `deploy/.env` (never edit it by hand to deploy; the `.env.example`
+   placeholder `0000000` counts as nothing deployed yet),
 4. `docker compose up -d caddy api model`, then checks that all three run the new tag,
 5. waits up to 120 s for `/healthz` through Caddy,
 6. runs `deploy/smoke.sh` (healthz, SPA headers, login as the smoke account, `/api/me`,
@@ -243,7 +246,9 @@ at an older artifact (keep the previous artifact until the new one has been live
    (`https://intermission.<tailnet-name>.ts.net`), `SMOKE_PASSWORD` (long, random),
    `GRAFANA_ADMIN_PASSWORD`. The TMDB key is added by the owner (`rotate-tmdb-key.md`).
 5. Get MovieLens into `data/raw/` (`tools/download_movielens.sh ml-32m`), build the images
-   (`deploy/build.sh <sha>`), set `TAG=<sha>` in `deploy/.env`, then build the first artifact:
+   (`deploy/build.sh <sha>`), set `TAG=<sha>` in `deploy/.env` (only so the `compose run train`
+   commands below use those images: `release.sh` needs no hand-set TAG, and treats the
+   `.env.example` placeholder `TAG=0000000` as "nothing deployed yet"), then build the first artifact:
 
    ```bash
    docker compose -f deploy/compose.yaml run --rm train ingest --dataset ml-32m

@@ -9,6 +9,8 @@
 #   - no qualifying commit in the window is an error
 #   - moves_forward: same or newer is fine, older or diverged is refused, an unknown running TAG
 #     fails closed, no TAG at all is fine
+#   - the .env.example placeholder TAG (0000000) counts as nothing deployed yet (first deploy),
+#     with or without a SHA, unless deploy/history lists a deploy (then it stops)
 #   - release.sh with no SHA: never builds locally (fetch exit 2 stops it), refuses to go back,
 #     refuses when the running TAG is unknown, works with --no-rollback; with a SHA the local-build
 #     fallback still applies
@@ -162,7 +164,7 @@ mf "$(c 4)" "$(c 4 | cut -c1-7)"; [[ $? -eq 0 ]] && ok "same: forward" || bad "c
 mf "$(c 4)" ""; [[ $? -eq 0 ]] && ok "nothing running: forward" || bad "empty TAG refused"
 mf "$(c 2)" "$(c 4 | cut -c1-7)"; [[ $? -eq 1 ]] && ok "older: refused (1)" || bad "c2 over c4 not refused"
 mf "$(c 4)" "${side:0:7}"; [[ $? -eq 1 ]] && ok "other line of history: refused (1)" || bad "diverged not refused"
-mf "$(c 4)" "0000000"; [[ $? -eq 2 ]] && ok "unknown running TAG: fails closed (2)" || bad "unknown TAG not refused"
+mf "$(c 4)" "1234abc"; [[ $? -eq 2 ]] && ok "unknown running TAG: fails closed (2)" || bad "unknown TAG not refused"
 
 echo "== release.sh with no SHA"
 mkdir -p "$tmp/data"/{db,exports,posters,reports,artifacts}
@@ -197,8 +199,43 @@ rel "$(c 4 | cut -c1-7)"
 grep -q "is not newer than the running version" <<<"$out" && ok "reason logged" || bad "out: $out"
 runs 4 "${green[@]}"
 
-rel "0000000"
+git -C "$tmp/repo" rev-parse -q --verify "1234abc^{commit}" >/dev/null && bad "fixture: 1234abc is a real commit" || ok "fixture: 1234abc is unknown"
+rel "1234abc"
 [[ $rc -ne 0 && "$(called fetch)" -eq 0 ]] && ok "unknown running TAG: refused before fetching" || bad "rc=$rc log: $(tr '\n' '|' < "$tmp/log")"
+grep -q "is not a commit in this repository" <<<"$out" && ok "reason logged" || bad "out: $out"
+
+# The .env.example placeholder (lib.sh TAG_PLACEHOLDER) means nothing is deployed yet: a first
+# deploy needs no hand-edited TAG. It goes ahead (fetches; the stubbed images then stay missing,
+# so it still exits non-zero), and the log says why.
+ph="$(bash -c "source '$here/lib.sh'; printf '%s' \"\$TAG_PLACEHOLDER\"")"
+rm -f "$tmp/history"
+rel "$ph"
+[[ $rc -ne 0 && "$(called fetch)" -eq 1 ]] && grep -qx "fetch $(c 4)" "$tmp/log" \
+  && ok "placeholder TAG: first deploy of the latest green commit goes ahead" || bad "rc=$rc log: $(tr '\n' '|' < "$tmp/log") out: $out"
+grep -q "nothing deployed yet" <<<"$out" && ok "placeholder logged as a first deploy" || bad "out: $out"
+grep -q "is not a commit in this repository" <<<"$out" && bad "placeholder refused as unknown: $out" || ok "placeholder not refused"
+# Only the exact placeholder: near misses (any SHA can start with 0) still fail closed.
+for near in 0000001 00000000 00000001; do
+  rel "$near"
+  [[ $rc -ne 0 && "$(called fetch)" -eq 0 ]] && grep -q "is not a commit in this repository" <<<"$out" \
+    && ok "near-placeholder TAG $near: still fails closed" || bad "near miss $near: rc=$rc out: $out"
+done
+
+# With a SHA too: fetched, then built locally (nothing published), no rollback target.
+rel "$ph" "$(c 3)" -- STUB_FETCH_RC=2
+[[ "$(called fetch)" -eq 1 && "$(called build)" -eq 1 ]] && ok "placeholder TAG with a SHA: fetched, then built" || bad "rc=$rc log: $(tr '\n' '|' < "$tmp/log")"
+grep -q "nothing deployed yet" <<<"$out" && ! grep -q "unknown commit" <<<"$out" && ok "placeholder with a SHA: first deploy, not refused" || bad "out: $out"
+
+# A placeholder while deploy/history lists a deploy: deploy/.env was re-created on a host that runs
+# a version. Treating it as a first deploy would skip the "older than running" check and leave no
+# rollback target, so it stops before fetching and names the SHA to restore.
+printf 'abc1234 2026-12-01T00:00:00Z\n' > "$tmp/history"
+rel "$ph"
+[[ $rc -ne 0 && "$(called fetch)" -eq 0 ]] && ok "placeholder with deploy history: refused before fetching" || bad "rc=$rc log: $(tr '\n' '|' < "$tmp/log")"
+grep -q "abc1234 was deployed" <<<"$out" && ok "names the last deployed SHA" || bad "out: $out"
+rel "$ph" "$(c 3)" -- STUB_FETCH_RC=2
+[[ $rc -ne 0 && "$(called fetch)" -eq 0 ]] && ok "placeholder with deploy history and a SHA: refused too" || bad "rc=$rc log: $(tr '\n' '|' < "$tmp/log")"
+rm -f "$tmp/history"
 
 echo "== release.sh with a SHA keeps the local-build fallback"
 rel "$(c 2 | cut -c1-7)" "$(c 3)" -- STUB_FETCH_RC=2
