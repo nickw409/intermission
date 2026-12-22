@@ -32,10 +32,19 @@ tests:
         values: '0+991x40'
       - series: 'recs_api_http_requests_total{code="500",route="GET /api/recommend"}'
         values: '0+9x40'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: High5xxRate
+        exp_alerts: []
+  # 4xx are the client's doing (401, 404, 429): 30% of them and no 5xx must not page.
+  - interval: 1m
+    input_series:
+      - series: 'recs_api_http_requests_total{code="200",route="GET /api/recommend"}'
+        values: '0+700x40'
       - series: 'recs_api_http_requests_total{code="404",route="GET /api/recommend"}'
-        values: '0+500x40'
+        values: '0+150x40'
       - series: 'recs_api_http_requests_total{code="429",route="GET /api/recommend"}'
-        values: '0+500x40'
+        values: '0+150x40'
     alert_rule_test:
       - eval_time: 30m
         alertname: High5xxRate

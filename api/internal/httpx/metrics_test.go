@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nickw409/intermission/api/internal/app"
 )
@@ -83,12 +84,13 @@ func TestMetricsEndpointCountsRequestsByRouteAndCode(t *testing.T) {
 			panic("after the header")
 		})
 		mux.HandleFunc("GET /api/dir/{id}/", func(w http.ResponseWriter, r *http.Request) {})
+		mux.HandleFunc("GET /api/slow", func(w http.ResponseWriter, r *http.Request) { time.Sleep(20 * time.Millisecond) })
 	})
 	do := func(method, path string) {
 		h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(method, path, nil))
 	}
 	for _, path := range []string{"/api/recommend", "/api/recommend", "/api/boom", "/api/panic",
-		"/api/late-panic", "/api/nope?q=secret42", "/api/dir/secret43"} {
+		"/api/late-panic", "/api/nope?q=secret42", "/api/dir/secret43", "/api/slow"} {
 		do("GET", path)
 	}
 	do("HEAD", "/api/recommend")
@@ -111,6 +113,15 @@ func TestMetricsEndpointCountsRequestsByRouteAndCode(t *testing.T) {
 		if got[k] != v {
 			t.Errorf("%s = %v, want %v", k, got[k], v)
 		}
+	}
+	// 20 ms is 0.02 s: above 0.01, at or under 0.025 (and nowhere near +Inf, where a
+	// millisecond or microsecond value would land).
+	slow := func(le string) float64 {
+		return got[`recs_api_http_request_duration_seconds_bucket{route="GET /api/slow",le="`+le+`"}`]
+	}
+	if slow("0.01") != 0 || slow("0.025") != 1 || slow("10") != 1 {
+		t.Errorf("a 20 ms request: le=0.01 %v, le=0.025 %v, le=10 %v; want 0, 1, 1 (durations in seconds)",
+			slow("0.01"), slow("0.025"), slow("10"))
 	}
 	// The handler returns at once, so all three land at or under 250 ms: this pins the unit
 	// (seconds; milliseconds or microseconds would put them in +Inf and fire RecommendP99High).
