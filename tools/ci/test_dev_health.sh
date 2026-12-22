@@ -16,8 +16,8 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 mkdir "$tmp/bin"
 
-# The stub. ISSUES: JSON array of open ci-broken issues; ISSUE_LOCKED: whether they are locked
-# (default false); LOCK_FAIL=1 makes `issue lock` fail. RUNS_<file>: JSON array of runs, newest
+# The stub. ISSUES: JSON array of open ci-broken issues; ISSUE_LOCKED: whether they are locked,
+# as `gh api repos/o/r/issues/N -q .locked` reports it (default false); LOCK_FAIL=1 makes `issue lock` fail. RUNS_<file>: JSON array of runs, newest
 # first (file with . replaced by _). Every call is appended to $LOG, one line each.
 cat >"$tmp/bin/gh" <<'STUB'
 #!/usr/bin/env bash
@@ -33,6 +33,12 @@ for ((i = 0; i < ${#args[@]}; i++)); do
 	--workflow) wf=${args[i + 1]} ;;
 	esac
 done
+if [[ $1 == api ]]; then
+	[[ $2 =~ ^repos/o/r/issues/[0-9]+$ ]] || { echo "stub gh: unexpected api path $2" >&2; exit 9; }
+	need "-q .locked"
+	echo "${ISSUE_LOCKED:-false}"
+	exit 0
+fi
 case "$1 $2" in
 "issue list")
 	need "--label ci-broken"; need "--state open"
@@ -42,9 +48,6 @@ case "$1 $2" in
 	[[ -n $wf ]] || need "--workflow"
 	var="RUNS_${wf//./_}"
 	jq -r "$q" <<<"${!var:-[]}" ;;
-"issue view")
-	need "--json locked"
-	jq -r "$q" <<<"{\"locked\":${ISSUE_LOCKED:-false}}" ;;
 "issue lock") if [[ ${LOCK_FAIL:-0} == 1 ]]; then exit 1; fi ;;
 "issue create") echo "https://github.com/o/r/issues/77" ;;
 *) ;;
@@ -61,14 +64,14 @@ bad() { echo "  FAIL: $*" >&2; fails=$((fails + 1)); }
 run() {
 	: >"$tmp/log"
 	local rc=0
-	env PATH="$tmp/bin:$PATH" LOG="$tmp/log" EVENT=schedule "$@" "$here/dev-health.sh" >"$tmp/out" 2>&1 || rc=$?
+	env PATH="$tmp/bin:$PATH" LOG="$tmp/log" GH_REPO=o/r EVENT=schedule "$@" "$here/dev-health.sh" >"$tmp/out" 2>&1 || rc=$?
 	if ((rc != 0)); then bad "script exited $rc: $(cat "$tmp/out")"; fi
 	return 0
 }
 # run_fail [VAR=VALUE...]: like run, but the script must exit non-zero.
 run_fail() {
 	: >"$tmp/log"
-	if env PATH="$tmp/bin:$PATH" LOG="$tmp/log" EVENT=schedule "$@" "$here/dev-health.sh" >"$tmp/out" 2>&1; then
+	if env PATH="$tmp/bin:$PATH" LOG="$tmp/log" GH_REPO=o/r EVENT=schedule "$@" "$here/dev-health.sh" >"$tmp/out" 2>&1; then
 		bad "script exited 0, want a failure: $(cat "$tmp/out")"
 	fi
 	return 0
@@ -152,6 +155,12 @@ wrote && bad "acted during the re-run: $(calls)" || ok "issue left open while th
 run "$locked" EVENT=workflow_run CONCLUSION=failure RUN_URL=https://x/ci/2 ISSUES="$open42" RUNS_ci_yml="[$ci_red,$(run_json success https://x/ci/1 aaa)]" RUNS_release_yml="[$rel_green]"
 grep -q '^gh issue comment 42 ' <<<"$(calls)" && ok "the re-run failing again comments on the same issue" || bad "no comment: $(calls)"
 
+echo "== a red run is reported while newer commits' runs are still going"
+run RUNS_ci_yml="[$running,$(run_json "" https://x/ci/4 ddd queued),$ci_red]" RUNS_release_yml="[$rel_green]"
+grep -q '^gh issue create ' <<<"$(calls)" && ok "issue opened behind running and queued runs" || bad "not opened: $(calls)"
+run "$locked" ISSUES="$open42" RUNS_ci_yml="[$running,$ci_green]" RUNS_release_yml="[$rel_green]"
+grep -q 'issue close' <<<"$(calls)" && bad "closed before the newest run finished" || ok "close waits for the newest run"
+
 echo "== an open issue that is not locked gets locked"
 run ISSUES="$open42" RUNS_ci_yml="[$ci_red]" RUNS_release_yml="[$rel_green]"
 grep -q '^gh issue lock 42$' <<<"$(calls)" && ok "locked #42 (still red)" || bad "not locked: $(calls)"
@@ -168,9 +177,9 @@ run ISSUES='[{"number":77}]' RUNS_ci_yml="[$ci_red]" RUNS_release_yml="[$rel_gre
 grep -q '^gh issue lock 77$' <<<"$(calls)" && ok "next run locks #77" || bad "not locked: $(calls)"
 
 echo "== missing input: refused"
-for env_args in "EVENT=" "EVENT=workflow_run RUN_URL=https://x/ci/2" "EVENT=workflow_run CONCLUSION=failure"; do
+for env_args in "EVENT=" "GH_REPO= EVENT=schedule" "EVENT=workflow_run RUN_URL=https://x/ci/2" "EVENT=workflow_run CONCLUSION=failure"; do
 	# shellcheck disable=SC2086 # split on purpose: VAR=VALUE words
-	if env PATH="$tmp/bin:$PATH" LOG="$tmp/log" $env_args "$here/dev-health.sh" >/dev/null 2>&1; then
+	if env PATH="$tmp/bin:$PATH" LOG="$tmp/log" GH_REPO=o/r $env_args "$here/dev-health.sh" >/dev/null 2>&1; then
 		bad "ran with: $env_args"
 	else
 		ok "refused: $env_args"
@@ -183,7 +192,7 @@ cat >"$tmp/bin/gh-fail" <<'EOF'
 exit 1
 EOF
 mkdir "$tmp/failbin" && cp "$tmp/bin/gh-fail" "$tmp/failbin/gh" && chmod +x "$tmp/failbin/gh"
-if env PATH="$tmp/failbin:$PATH" EVENT=schedule "$here/dev-health.sh" >/dev/null 2>&1; then
+if env PATH="$tmp/failbin:$PATH" GH_REPO=o/r EVENT=schedule "$here/dev-health.sh" >/dev/null 2>&1; then
 	bad "exit 0 with a failing gh"
 else
 	ok "exit non-zero"
