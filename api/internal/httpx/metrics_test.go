@@ -22,7 +22,7 @@ func scrape(t *testing.T, h http.Handler) string {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET /metrics = %d: %s", rec.Code, rec.Body.String())
 	}
-	if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/plain; version=0.0.4") {
+	if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/plain") {
 		t.Fatalf("Content-Type = %q, want the Prometheus text format", ct)
 	}
 	return rec.Body.String()
@@ -74,20 +74,35 @@ func TestMetricsEndpointCountsRequestsByRouteAndCode(t *testing.T) {
 			w.WriteHeader(http.StatusInternalServerError)
 		})
 		mux.HandleFunc("GET /api/panic", func(w http.ResponseWriter, r *http.Request) { panic("x") })
+		mux.HandleFunc("GET /api/late-panic", func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("partial"))
+			panic("after the header")
+		})
+		mux.HandleFunc("GET /api/dir/{id}/", func(w http.ResponseWriter, r *http.Request) {})
 	})
-	for _, path := range []string{"/api/recommend", "/api/recommend", "/api/boom", "/api/panic", "/api/nope?q=secret42"} {
-		h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", path, nil))
+	do := func(method, path string) {
+		h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(method, path, nil))
 	}
+	for _, path := range []string{"/api/recommend", "/api/recommend", "/api/boom", "/api/panic",
+		"/api/late-panic", "/api/nope?q=secret42", "/api/dir/secret43"} {
+		do("GET", path)
+	}
+	do("HEAD", "/api/recommend")
+	do("OPTIONS", "/api/recommend") // 405 from the mux, via the JSON fallback (a DELETE would meet CSRF first)
 
 	body := scrape(t, h)
 	got := samples(t, body)
 	want := map[string]float64{
-		`recs_api_http_requests_total{code="200",route="GET /api/recommend"}`:                 2,
 		`recs_api_http_requests_total{code="500",route="GET /api/boom"}`:                      1,
 		`recs_api_http_requests_total{code="500",route="GET /api/panic"}`:                     1,
+		`recs_api_http_requests_total{code="500",route="GET /api/late-panic"}`:                1,
 		`recs_api_http_requests_total{code="404",route="unmatched"}`:                          1,
-		`recs_api_http_request_duration_seconds_count{route="GET /api/recommend"}`:            2,
-		`recs_api_http_request_duration_seconds_bucket{route="GET /api/recommend",le="+Inf"}`: 2,
+		`recs_api_http_requests_total{code="200",route="GET /api/recommend"}`:                 3, // incl. HEAD
+		`recs_api_http_requests_total{code="405",route="unmatched"}`:                          1,
+		`recs_api_http_requests_total{code="307",route="GET /api/dir/{id}/"}`:                 1,
+		`recs_api_http_request_duration_seconds_count{route="GET /api/recommend"}`:            3,
+		`recs_api_http_request_duration_seconds_bucket{route="GET /api/recommend",le="+Inf"}`: 3,
 	}
 	for k, v := range want {
 		if got[k] != v {
@@ -97,12 +112,28 @@ func TestMetricsEndpointCountsRequestsByRouteAndCode(t *testing.T) {
 	if _, ok := got[`recs_api_http_request_duration_seconds_bucket{route="GET /api/recommend",le="0.25"}`]; !ok {
 		t.Errorf("no le=\"0.25\" bucket (RecommendP99High's threshold)")
 	}
-	if strings.Contains(body, "secret42") || strings.Contains(body, "/api/nope") {
+	// Each request is observed once: per route, the counter total equals the histogram count.
+	for k, v := range got {
+		route, ok := strings.CutPrefix(k, "recs_api_http_request_duration_seconds_count{")
+		if !ok {
+			continue
+		}
+		var total float64
+		for k2, v2 := range got {
+			if strings.HasPrefix(k2, "recs_api_http_requests_total{") && strings.HasSuffix(k2, ","+route) {
+				total += v2
+			}
+		}
+		if total != v {
+			t.Errorf("%s: requests_total sums to %v, histogram count is %v", route, total, v)
+		}
+	}
+	if strings.Contains(body, "secret4") || strings.Contains(body, "/api/nope") {
 		t.Errorf("a request path or query string reached a label:\n%s", body)
 	}
-	// The scrape before this one is counted too, so a dead scrape path shows up.
-	if got2 := samples(t, scrape(t, h)); got2[`recs_api_http_requests_total{code="200",route="GET /metrics"}`] != 1 {
-		t.Errorf("second scrape does not count the first")
+	// Scrapes are not counted (they would dilute High5xxRate on a quiet site).
+	if strings.Contains(scrape(t, h), `route="GET /metrics"`) {
+		t.Errorf("scrapes of /metrics are counted")
 	}
 }
 

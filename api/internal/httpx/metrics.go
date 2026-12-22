@@ -1,8 +1,10 @@
 package httpx
 
-// Request metrics for Prometheus, served at GET /metrics on recs-api's own
-// listener. Caddy never proxies /metrics (deploy/Caddyfile), so only
-// Prometheus on the internal backend network can read it.
+// Request metrics for Prometheus, served at GET /metrics. It shares recs-api's
+// one listener (8081) with the API: what keeps it private is that Caddy refuses
+// /metrics from outside (deploy/Caddyfile, tested by deploy/tests/check_edge.sh)
+// and that 8081 is published nowhere, so only containers on recs-api's Docker
+// networks (Prometheus, on backend) can read it.
 //
 // The alert rules in deploy/alerts/intermission.yml read:
 //
@@ -11,7 +13,10 @@ package httpx
 //
 // route is the ServeMux pattern that matched ("GET /api/movies/{movieId}") or
 // "unmatched", so its values are bounded by the registered routes and never
-// carry IDs or query strings. code is the response status. The Go runtime and
+// carry IDs or query strings (a trailing-slash redirect keeps the registered
+// pattern too). code is the response status. Prometheus's own scrapes are not
+// counted: at one every 15 s they would swamp a quiet site's traffic and dilute
+// High5xxRate's error ratio. The Go runtime and
 // process collectors add memory, goroutine and file-descriptor gauges.
 
 import (
@@ -22,6 +27,9 @@ import (
 	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
+
+// metricsRoute is the pattern of the scrape endpoint, whose requests are not counted.
+const metricsRoute = "GET /metrics"
 
 // durationBuckets are the histogram's upper bounds in seconds. 0.25 must stay
 // a boundary: RecommendP99High alerts on p99 > 250 ms, and histogram_quantile

@@ -25,7 +25,7 @@ func Register(mux *http.ServeMux, d *app.Deps) { registerWith(mux, d, defaultMet
 
 func registerWith(mux *http.ServeMux, d *app.Deps, m *metrics) {
 	// Prometheus only: Caddy never proxies /metrics (see metrics.go).
-	mux.Handle("GET /metrics", m.handler())
+	mux.Handle(metricsRoute, m.handler())
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		if healthy(r.Context(), d) {
@@ -60,7 +60,9 @@ func healthy(ctx context.Context, d *app.Deps) bool {
 //  2. access log: one JSON line per request with request_id, method, route,
 //     status, latency_ms and user_id (when a session was found). It never
 //     logs bodies, query strings, cookies or other headers. The same route,
-//     status and latency feed the /metrics counters (metrics.go);
+//     status and latency feed the /metrics counters (metrics.go), except for
+//     the scrapes of /metrics itself, and for a request aborted with
+//     http.ErrAbortHandler, which is neither logged nor counted;
 //  3. panic recovery: 500 internal, details only in the log;
 //  4. CSRF for every mutating method (see csrf.go);
 //  5. the 64 KB body cap (http.MaxBytesReader; DecodeJSON maps it to 413).
@@ -84,6 +86,7 @@ func wrapWith(h http.Handler, d *app.Deps, m *metrics) http.Handler {
 		ctx = context.WithValue(ctx, infoKey{}, info)
 		r = r.WithContext(ctx)
 		sw := &statusWriter{ResponseWriter: w}
+		panicked := false
 
 		func() {
 			defer func() {
@@ -91,6 +94,7 @@ func wrapWith(h http.Handler, d *app.Deps, m *metrics) http.Handler {
 					if v == http.ErrAbortHandler {
 						panic(v)
 					}
+					panicked = true
 					logger.LogAttrs(ctx, slog.LevelError, "panic",
 						slog.String("request_id", id),
 						slog.Any("value", v),
@@ -113,7 +117,15 @@ func wrapWith(h http.Handler, d *app.Deps, m *metrics) http.Handler {
 			route = "unmatched"
 		}
 		elapsed := time.Since(start)
-		m.observe(route, sw.status(), elapsed.Seconds())
+		if route != metricsRoute {
+			// A handler that panics after writing its header has already sent that
+			// status, but the request failed: count it as the 500 it is.
+			code := sw.status()
+			if panicked {
+				code = http.StatusInternalServerError
+			}
+			m.observe(route, code, elapsed.Seconds())
+		}
 		attrs := []slog.Attr{
 			slog.String("request_id", id),
 			slog.String("method", r.Method),
