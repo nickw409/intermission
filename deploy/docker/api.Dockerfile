@@ -23,7 +23,7 @@ RUN mkdir -p /out/root/run/recs /out/root/srv/data/db /out/root/srv/data/exports
  && chown 10002:10000 /out/root/run/recs && chmod 0750 /out/root/run/recs \
  && chown -R 10001:10001 /out/root/srv/data && chmod 1777 /out/root/tmp
 
-FROM gcr.io/distroless/static-debian13:nonroot@sha256:aafe993665bf6200db38a02c11a9351e782a84b6a45e7f33b6695638c88e3931
+FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
 ARG GIT_SHA=unknown
 LABEL org.opencontainers.image.title="intermission-api" \
       org.opencontainers.image.source="https://github.com/nickw409/intermission" \
