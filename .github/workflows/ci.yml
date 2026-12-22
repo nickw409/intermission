@@ -3,13 +3,18 @@
 name: ci
 on:
   push:
-    branches: [main]
+    # dev too: PRs merge into dev without waiting for CI, so dev's own runs catch what two PRs
+    # break together. A failure there opens a ci-broken issue (dev-health.yml).
+    branches: [main, dev]
   pull_request:
 permissions:
   contents: read
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  # Pushes (main, dev) get one group per branch and commit and are never cancelled: a cancelled
+  # run on dev would hide its failure, and quick merges could cancel every run. PRs cancel
+  # superseded runs.
+  group: ci-${{ github.event_name == 'push' && format('{0}-{1}', github.ref, github.sha) || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   secrets:
@@ -77,7 +82,9 @@ jobs:
           -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
       - run: ccache -z && cmake --build --preset ${{ matrix.preset }} && ccache --show-stats
         env: { CCACHE_DIR: '${{ github.workspace }}/.ccache', CCACHE_MAXSIZE: 1G, CCACHE_BASEDIR: '${{ github.workspace }}' }
-      - if: github.event_name == 'push'
+      # main only: dev pushes would add ~1 GB entries that evict main's (PRs and dev
+      # restore from main's cache).
+      - if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .ccache
@@ -115,7 +122,9 @@ jobs:
           cmake --preset fuzz -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           && ccache -z && cmake --build --preset fuzz && ccache --show-stats
         env: { CCACHE_DIR: '${{ github.workspace }}/.ccache', CCACHE_MAXSIZE: 1G, CCACHE_BASEDIR: '${{ github.workspace }}' }
-      - if: github.event_name == 'push'
+      # main only: dev pushes would add ~1 GB entries that evict main's (PRs and dev
+      # restore from main's cache).
+      - if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .ccache
@@ -128,6 +137,16 @@ jobs:
       - if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: { name: fuzz-out, path: build/fuzz/fuzz-out, retention-days: 7 }
+
+  ci-tooling:
+    name: ci tooling (dev-health)
+    timeout-minutes: 5
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: shellcheck -x tools/ci/*.sh
+      - run: tools/ci/test_dev_health.sh
 
   go:
     timeout-minutes: 20
