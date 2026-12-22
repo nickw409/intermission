@@ -202,10 +202,6 @@ echo "== release.sh with a SHA keeps the local-build fallback"
 rel "$(c 2 | cut -c1-7)" "$(c 3)" -- STUB_FETCH_RC=2
 [[ "$(called fetch)" -eq 1 && "$(called build)" -eq 1 ]] && ok "fetched, then built locally" || bad "log: $(tr '\n' '|' < "$tmp/log")"
 
-if [[ $fails -gt 0 ]]; then
-  echo "$fails check(s) failed" >&2
-  exit 1
-fi
 echo "== release.sh without Docker access: re-runs itself as the deploy user, before anything else"
 mkdir -p "$tmp/denied"
 printf '#!/usr/bin/env bash\necho "permission denied while trying to connect to the docker API at unix:///var/run/docker.sock" >&2\nexit 1\n' > "$tmp/denied/docker"
@@ -218,4 +214,9 @@ rel "$(c 3)" --no-rollback "$(c 4)" -- PATH="$tmp/denied:$tmp/bin:$PATH"
   && ok "sudo -u deploy with its own path and arguments" || bad "re-run: rc=$rc log=$(cat "$tmp/log") out=$out"
 [[ "$(called fetch)" -eq 0 && "$(called build)" -eq 0 ]] && ok "nothing fetched or built first" || bad "acted before re-running: $(cat "$tmp/log")"
 
+
+if [[ $fails -gt 0 ]]; then
+  echo "$fails check(s) failed" >&2
+  exit 1
+fi
 echo "PASS: release.sh latest green"
