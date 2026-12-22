@@ -280,3 +280,6 @@ bridge, but the host could still reach it on the internal `backend` bridge, so i
 image and its config without closing the path. Revisit this if the host ever runs untrusted
 local users or workloads; the fix then is host firewall rules (the `DOCKER-USER` chain)
 dropping host-originated traffic to the bridge subnets.
+
+The host firewall (`firewall.md`) does not change this: it limits what containers and the host
+can reach on the LAN, not what the host can reach in its containers.
