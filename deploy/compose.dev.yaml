@@ -1,7 +1,8 @@
 # Development overrides: the same images and hardening as production, plus
 #   - its own compose project (intermission-dev), so `up`/`down -v` never touch production
 #     containers, networks or volumes,
-#   - its own loopback ports (site 127.0.0.1:8088, Prometheus 9091, Grafana 3001),
+#   - its own loopback ports (site 127.0.0.1:8088, Prometheus 9091, Alertmanager 9094,
+#     Grafana 3001),
 #   - its own data directory (RECS_DEV_DATA_DIR, default data/dev/; create it with
 #     `sudo RECS_DATA_DIR=$PWD/data/dev deploy/init-data.sh`),
 #   - debug logging,
@@ -64,6 +65,14 @@ services:
   grafana:
     ports: !override
       - "127.0.0.1:3001:3000"
+
+  alertmanager:
+    ports: !override
+      - "127.0.0.1:9094:9093"
+    volumes: !override
+      - ./monitoring/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - ${RECS_DEV_DATA_DIR:-../data/dev}/ops/alerting:/etc/alertmanager/secrets:ro
+      - alertmanager-data:/alertmanager
 
   node-exporter:
     volumes:

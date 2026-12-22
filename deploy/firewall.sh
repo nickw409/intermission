@@ -17,6 +17,7 @@
 # logged at most 6 lines a minute per kind; addresses and ports only, never payloads):
 #   container -> container on a Docker bridge   untouched (Docker's own rules)
 #   recs-api's bridge (EGRESS_BRIDGE) -> internet   TCP 443 and DNS (port 53), public addresses only
+#   Alertmanager's bridge (ALERT_BRIDGE) -> internet   the same (ntfy.sh, Healthchecks.io)
 #   any other container -> anywhere outside Docker  nothing
 #   container -> the host itself                 replies only
 #   LAN / tailnet -> a container                 nothing (only 127.0.0.1-published ports exist)
@@ -38,6 +39,8 @@
 # Settings (environment; the systemd unit reads /etc/default/intermission-firewall):
 #   RECS_FW_EGRESS_BRIDGE    recs-api's egress bridge (default br-intm-egress; must match
 #                            RECS_EGRESS_BRIDGE in deploy/.env)
+#   RECS_FW_ALERT_BRIDGE     Alertmanager's bridge (default br-intm-alerts; must match
+#                            RECS_ALERT_BRIDGE in deploy/.env)
 #   RECS_FW_EXTRA_BLOCK      extra addresses or CIDRs to treat as LAN, space-separated: the
 #                            house's public IPv4 (hairpin NAT to the router), a delegated IPv6
 #                            prefix such as a /56
@@ -52,6 +55,8 @@ set -Eeuo pipefail
 TABLE=intermission_fw
 STATE="${RECS_FW_STATE:-/run/intermission-firewall.nft}"
 EGRESS_BRIDGE="${RECS_FW_EGRESS_BRIDGE:-br-intm-egress}"
+# Unset means the default; set but empty is refused (render), not read as "no alerts bridge".
+ALERT_BRIDGE="${RECS_FW_ALERT_BRIDGE-br-intm-alerts}"
 TS_PORT="${RECS_FW_TAILSCALE_PORT:-41641}"
 # Where the host's real resolvers can be listed. With Tailscale MagicDNS, /etc/resolv.conf holds
 # only 100.100.100.100 and tailscaled forwards other names to the resolvers it saved in the
@@ -194,7 +199,7 @@ chains() {
 		ct state established,related return
 		ip daddr @lan4 jump container_to_lan
 		ip6 daddr @lan6 jump container_to_lan
-		iifname != "$EGRESS_BRIDGE" jump container_egress
+		iifname != { "$EGRESS_BRIDGE", "$ALERT_BRIDGE" } jump container_egress
 		tcp dport 443 return
 		meta l4proto { tcp, udp } th dport 53 return
 		jump container_egress
@@ -260,6 +265,9 @@ render() {
 	if ! [[ $EGRESS_BRIDGE =~ ^[A-Za-z0-9_.-]{1,15}$ ]]; then
 		die "RECS_FW_EGRESS_BRIDGE is not an interface name: '$EGRESS_BRIDGE'"
 	fi
+	if ! [[ $ALERT_BRIDGE =~ ^[A-Za-z0-9_.-]{1,15}$ ]]; then
+		die "RECS_FW_ALERT_BRIDGE is not an interface name: '$ALERT_BRIDGE'"
+	fi
 
 	local lan4=("${STATIC_LAN4[@]}") lan6=("${STATIC_LAN6[@]}") dns4=() dns6=() gw4=() gw6=()
 	local a extra=() rt dns uids
@@ -322,6 +330,10 @@ warnings() {
 		warn "no interface $EGRESS_BRIDGE: is RECS_EGRESS_BRIDGE=$EGRESS_BRIDGE in deploy/.env and" \
 			"the stack up? Until then recs-api cannot reach TMDB"
 	fi
+	if ! ip link show "$ALERT_BRIDGE" >/dev/null 2>&1; then
+		warn "no interface $ALERT_BRIDGE: is RECS_ALERT_BRIDGE=$ALERT_BRIDGE in deploy/.env and" \
+			"the monitoring profile up? Until then Alertmanager cannot deliver alerts"
+	fi
 }
 
 need() { command -v "$1" >/dev/null || die "$1 not found (install: $2)"; }
@@ -352,7 +364,7 @@ cmd_apply() {
 	install -m 0600 "$tmp" "$STATE"
 	live >"$STATE.live"
 	chmod 0600 "$STATE.live"
-	echo "firewall: applied table inet $TABLE (egress bridge $EGRESS_BRIDGE)"
+	echo "firewall: applied table inet $TABLE (egress bridges $EGRESS_BRIDGE, $ALERT_BRIDGE)"
 	echo "  resolvers: $(resolvers | paste -sd ' ')"
 }
 

@@ -21,7 +21,7 @@ The site is live (as of 2026-11-12). It went public through Tailscale Funnel on 
 - **Images:** every push to `main` builds amd64 and arm64 images, publishes them to public GHCR packages and signs them with cosign (`release.yml`). The host pulls and verifies them with `deploy/fetch-images.sh`; a set that fails verification stops the release.
 - **Deploys are manual**, on the Pi (`deploy/runbooks/deploy.md`): `deploy/release.sh` alone deploys the newest commit on `main` whose `ci.yml` and `release.yml` passed, using verified registry images only; `deploy/release.sh <sha>` deploys a named commit; `deploy/release.sh --list` shows what is live. Merging to `main` deploys nothing. The release first checks that the new recs-model can load the current artifact and stops if a retrain is needed ("Retrain detection" in the runbook).
 - **Host setup:** run `sudo RECS_DATA_DIR=... RECS_OPS_OWNER=deploy deploy/init-data.sh` (every time, so `data/ops/textfile` stays the deploy user's).
-- **Alerts are not delivered anywhere yet.** Prometheus rules (including `ImageVerifyRefused`) fire only at `127.0.0.1:9090/alerts` on the host, when the monitoring profile runs (`deploy/runbooks/monitoring.md`, "Known gaps").
+- **Alerts** go to the owner's phone through ntfy.sh, and a Watchdog heartbeat goes to Healthchecks.io, which reports a silent host. Both need the `monitoring` profile running and the two URL files in `data/ops/alerting/` (`deploy/runbooks/monitoring.md`, "Alert delivery"). Grafana is a separate `dashboards` profile.
 - **Open plans:**
   - `docs/plans/2026-11-12-pi-migration.md`: what is left of the move (§4 desktop↔Pi transfer of exports and artifacts, §5 checks on the Pi).
   - `docs/plans/2026-11-12-automated-deploy.md`: alert delivery, then an auto-deploy timer and auto-retrain. Steps 1–4 need owner decisions first.
@@ -54,7 +54,7 @@ The site is live (as of 2026-11-12). It went public through Tailscale Funnel on 
    - Every SQL statement is prepared, with bound parameters.
    - Never log passwords, tokens, cookies or rating payloads.
    - Secrets (the TMDB key) come from environment variables, never from the repo.
-8. **Dependencies.** Pin every dependency version: FetchContent tags, `go.sum`, `package-lock.json`. There is no runtime network access except recs-api's TMDB fetches (posters and movie details).
+8. **Dependencies.** Pin every dependency version: FetchContent tags, `go.sum`, `package-lock.json`. There is no runtime network access except recs-api's TMDB fetches (posters and movie details) and Alertmanager's alert delivery to ntfy.sh and Healthchecks.io (owner-approved 2026-12-21; `deploy/runbooks/monitoring.md`).
 9. **Learning codebase.** Prefer clear code over clever code. Each model's `.cpp` starts with a comment block explaining the math, with references.
 10. **Data.** Never commit MovieLens data, `data/`, or anything derived from it. Model factors and datasets are never offered for download (license).
 11. **Public repo.**

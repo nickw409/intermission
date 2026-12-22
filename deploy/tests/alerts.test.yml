@@ -6,6 +6,19 @@ rule_files:
 evaluation_interval: 1m
 
 tests:
+  # Watchdog fires from the first evaluation with no input at all: it must never depend on
+  # a scrape, or a dead target would also silence the heartbeat that reports it.
+  - interval: 1m
+    input_series: []
+    alert_rule_test:
+      - eval_time: 0m
+        alertname: Watchdog
+        exp_alerts:
+          - exp_labels: { severity: none }
+            exp_annotations:
+              summary: Heartbeat for the alert pipeline; it should always be firing
+              runbook: deploy/runbooks/monitoring.md
+
   # A failed restore drill fires JobFailed; a failed nightly step does too; ok steps don't.
   - interval: 1m
     input_series:

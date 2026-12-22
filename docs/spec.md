@@ -580,7 +580,7 @@ Deliverables:
 3. Never change the evaluation protocol (split, relevance threshold, metrics) to improve a model's numbers. Protocol changes need the owner's sign-off and bump the report schema version.
 4. After each phase, write `docs/phase-N.md`: what was built, gate results, the headline metrics table, and anything surprising.
 5. All randomness is seeded and every seed is recorded in the report.
-6. Pin every dependency version. No network access at runtime except recs-api's TMDB fetches (posters and movie details). The Wikidata fetch is a batch-time host script, not runtime access.
+6. Pin every dependency version. No network access at runtime except recs-api's TMDB fetches (posters and movie details) and Alertmanager's alert delivery (ntfy.sh push, Healthchecks.io heartbeat; owner-approved 2026-12-21). The Wikidata fetch is a batch-time host script, not runtime access.
 7. Keep secrets (TMDB key) in environment variables loaded by systemd, never in the repo.
 8. Prefer clear code over clever code in librecs. This is a learning codebase, so each model's file starts with a comment block explaining the math, with references.
 

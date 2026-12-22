@@ -5,9 +5,11 @@
 #
 #   host  (this namespace)  the production host: runs deploy/firewall.sh
 #     br-intm-egress  172.30.0.1/24  fd30::1/64   recs-api's egress bridge (may reach the internet)
+#     br-intm-alerts  172.29.0.1/24  fd29::1/64   Alertmanager's bridge (may reach the internet)
 #     docker0         172.31.0.1/24  fd31::1/64   any other Docker bridge (may not)
 #     up0   192.168.77.2/24  198.51.100.2/24  fd77::2/64  2001:db8:77::2/64   the LAN uplink
 #   api   172.30.0.2  fd30::2   a container on the egress bridge
+#   am    172.29.0.2  fd29::2   Alertmanager, on the alerts bridge
 #   web   172.31.0.2  fd31::2   a container on docker0 (Caddy, Grafana, ...)
 #   lan   the router and the rest of the world, routed through up0:
 #         192.168.77.1  fd77::1          router (default gateway) and DNS resolver
@@ -58,7 +60,7 @@ bad() { echo "  FAIL: $*" >&2; fails=$((fails + 1)); }
 
 # --- topology ---
 ip link set lo up
-for ns in api web lan; do
+for ns in api am web lan; do
 	ip netns add "$ns"
 	ip -n "$ns" link set lo up
 done
@@ -94,12 +96,13 @@ container() {
 	ip -n lan -6 route add "$v6::/64" via fd77::2
 }
 container api br-intm-egress 172.30.0 fd30
+container am br-intm-alerts 172.29.0 fd29
 container web docker0 172.31.0 fd31
 sysctl -qw net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1
 # Prime the neighbour tables: the first IPv6 packet on a new path waits about a second for
 # neighbour discovery, which a probe would otherwise read as a drop.
 for a in 192.168.77.1 192.168.77.50 fd77::1 2001:db8:77::1; do ping -c1 -W2 "$a" >/dev/null || true; done
-for ns in api web; do
+for ns in api am web; do
 	for a in 203.0.113.10 2001:db8:ff::10; do ip netns exec "$ns" ping -c1 -W2 "$a" >/dev/null || true; done
 done
 
@@ -212,6 +215,17 @@ api  tcp 198.51.100.1    443  - blocked  # a LAN device on a public IPv4 subnet 
 api  tcp 2001:db8:77::1  443  - blocked  # a LAN device on the LAN's public IPv6 prefix
 api  tcp 172.30.0.1      2222 - blocked  # the host, on the bridge address
 api  tcp 192.168.77.2    2222 - blocked  # the host, on its LAN address
+am   tcp 203.0.113.10    443  - open     # Alertmanager -> ntfy.sh, Healthchecks.io
+am   tcp 2001:db8:ff::10 443  - open     # ... over IPv6
+am   udp 203.0.113.10    53   - open     # Alertmanager -> a public DNS resolver
+am   tcp 203.0.113.10    80   - blocked  # the internet on anything but 443 and 53
+am   udp 192.168.77.1    53   - blocked  # the LAN's resolver
+am   tcp 192.168.77.1    80   - blocked  # the router's admin page
+am   tcp 192.168.77.50   443  - blocked  # another LAN device, even on 443
+am   tcp fd77::1         443  - blocked  # the router over IPv6 ULA
+am   tcp 100.101.102.103 22   - blocked  # a tailnet peer
+am   tcp 198.51.100.1    443  - blocked  # a LAN device on a public IPv4 subnet
+am   tcp 172.29.0.1      2222 - blocked  # the host, on the bridge address
 web  tcp 203.0.113.10    443  - blocked  # any other container: no internet at all
 web  udp 203.0.113.10    53   - blocked  # ... not even DNS
 web  tcp 2001:db8:ff::10 443  - blocked  # ... over IPv6
@@ -325,6 +339,10 @@ out="$(RECS_FW_RESOLV_CONF="$tmp/resolv.ts" fw print 2>&1)"
 grep -q "only resolvers found are Tailscale's" <<<"$out" && ok "MagicDNS alone: warned" || bad "no warning for MagicDNS alone"
 out="$(RECS_FW_EGRESS_BRIDGE=br-nosuch fw print 2>&1)"
 grep -q 'no interface br-nosuch' <<<"$out" && ok "missing egress bridge: warned" || bad "no warning for a missing egress bridge"
+out="$(RECS_FW_ALERT_BRIDGE=br-nosuch2 fw print 2>&1)"
+grep -q 'no interface br-nosuch2' <<<"$out" && ok "missing alerts bridge: warned" || bad "no warning for a missing alerts bridge"
+out="$(fw print 2>&1)"
+grep -q 'no interface' <<<"$out" && bad "warned with both bridges present: $out" || ok "both bridges present: no bridge warning"
 
 echo "== apply again: unchanged, counters kept"
 before="$(counter container_to_lan)"
@@ -344,7 +362,8 @@ rc=0; run_probe api tcp 192.168.77.1 80 || rc=$?
 echo "== bad settings are refused before anything changes"
 before="$(nft -s list table inet intermission_fw)"
 for bad_env in 'RECS_FW_DNS=1.2.3.4;drop' 'RECS_FW_DNS=0.0.0.0/0' 'RECS_FW_EXTRA_BLOCK=10.0.0.0/8}' \
-	'RECS_FW_TAILSCALE_PORT=99999' 'RECS_FW_EGRESS_BRIDGE=br-"x"'; do
+	'RECS_FW_TAILSCALE_PORT=99999' 'RECS_FW_EGRESS_BRIDGE=br-"x"' 'RECS_FW_ALERT_BRIDGE=br-"x"' \
+	'RECS_FW_ALERT_BRIDGE=br-intm-alerts-too-long' 'RECS_FW_ALERT_BRIDGE='; do
 	if env "$bad_env" "$here/firewall.sh" apply >"$tmp/out" 2>&1; then bad "$bad_env accepted"
 	else ok "$bad_env refused"; fi
 done

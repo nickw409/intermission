@@ -14,6 +14,16 @@
 groups:
   - name: intermission
     rules:
+      # Always firing, on purpose. Alertmanager sends it to Healthchecks.io every minute
+      # (deploy/monitoring/alertmanager.yml); when the pings stop, Healthchecks tells the owner
+      # that this whole alert pipeline (host, Prometheus, Alertmanager or their network) is down.
+      - alert: Watchdog
+        expr: vector(1)
+        labels: { severity: none }
+        annotations:
+          summary: Heartbeat for the alert pipeline; it should always be firing
+          runbook: deploy/runbooks/monitoring.md
+
       - alert: SiteDown
         expr: up{job="api"} == 0
         for: 5m

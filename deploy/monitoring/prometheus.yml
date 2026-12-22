@@ -6,9 +6,13 @@ global:
 rule_files:
   - /etc/prometheus/alerts/*.yml
 
-# Notifications: Prometheus evaluates the rules below and shows firing alerts at
-# http://127.0.0.1:9090/alerts. Delivering them (push, email) needs an Alertmanager receiver
-# chosen by the owner; see deploy/runbooks/monitoring.md.
+# Notifications: Prometheus evaluates the rules and sends firing alerts to Alertmanager
+# (deploy/monitoring/alertmanager.yml), which pushes them to the owner through ntfy.sh and
+# sends the Watchdog heartbeat to Healthchecks.io. Runbook: deploy/runbooks/monitoring.md.
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["alertmanager:9093"]
 
 scrape_configs:
   # recs-api serves /metrics on its internal listener (backend network only; Caddy never
