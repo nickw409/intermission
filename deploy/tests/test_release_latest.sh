@@ -12,6 +12,8 @@
 #   - release.sh with no SHA: never builds locally (fetch exit 2 stops it), refuses to go back,
 #     refuses when the running TAG is unknown, works with --no-rollback; with a SHA the local-build
 #     fallback still applies
+#   - release.sh without Docker access re-runs itself (own path, same arguments) as the deploy
+#     user before fetching or building anything (docker, sudo and id stubbed)
 #
 #   deploy/tests/test_release_latest.sh
 # ok/bad always succeed, so `cond && ok || bad` is a safe if-then-else.
