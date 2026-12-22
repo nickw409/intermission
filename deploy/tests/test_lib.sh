@@ -6,6 +6,7 @@
 #   - one shared lock serialises release/backup/nightly/restore-drill; nested calls pass
 #   - training_changed: which commit pairs recommend a retrain
 #   - check_artifact: exit codes, the old-image skip and fail-closed start errors (compose stubbed)
+#   - .env.example's TAG is lib.sh's TAG_PLACEHOLDER (release.sh reads it as nothing deployed yet)
 #   - run_as_deploy_user: re-runs the command as the deploy user only when Docker refuses with
 #     "permission denied" and that user exists and is not the caller (docker and sudo stubbed)
 #
@@ -162,6 +163,10 @@ grep -q 'rc=0 out=\[\]' <<<"$out" && grep -q 'predates --check' <<<"$out" \
 out="$(HELP='Error response from daemon: no such image' HELP_RC=1 OUT='' CHECK_RC=0 ca)"
 grep -q 'rc=2 out=\[\]' <<<"$out" && grep -q 'no such image' <<<"$out" \
   && ok "image that cannot start: fails, with the reason" || bad "start-failure case: $out"
+
+echo "== TAG placeholder"
+out="$(run_lib 'grep -qx "TAG=$TAG_PLACEHOLDER" "$DEPLOY_DIR/.env.example" && echo match')"
+grep -qx match <<<"$out" && ok ".env.example ships TAG=\$TAG_PLACEHOLDER" || bad ".env.example TAG is not lib.sh's TAG_PLACEHOLDER: $out"
 
 echo "== run_as_deploy_user"
 mkdir -p "$tmp/rbin"

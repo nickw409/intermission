@@ -16,7 +16,6 @@ COMPOSE_FILE="$DEPLOY_DIR/compose.yaml"
 IMAGES=(api model train web backup)
 # TAG in a fresh deploy/.env (copied from .env.example): no image set has been deployed yet.
 # release.sh treats it like an empty TAG and rewrites it on the first deploy.
-# shellcheck disable=SC2034  # read by release.sh, which sources this file
 TAG_PLACEHOLDER=0000000
 
 log() { printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >&2; }
@@ -89,6 +88,24 @@ env_get() {
   local key="$1"
   [[ -f "$ENV_FILE" ]] || return 0
   sed -n "s/^${key}=//p" "$ENV_FILE" | tail -n 1
+}
+
+# running_tag: the image set deployed now, from TAG in the env file; empty when nothing is
+# deployed yet (no TAG, or exactly TAG_PLACEHOLDER). A placeholder while deploy/history lists a
+# deploy means the env file was re-created on a host that already runs a version: stop rather than
+# call it a first deploy, which would skip the "older than running" check and the rollback target.
+running_tag() {
+  local tag last
+  tag="$(env_get TAG)"
+  if [[ "$tag" == "$TAG_PLACEHOLDER" ]]; then
+    if [[ -s "$HISTORY_FILE" ]]; then
+      last="$(tail -n 1 "$HISTORY_FILE" | cut -d' ' -f1)"
+      die "TAG in $ENV_FILE is the .env.example placeholder, but $HISTORY_FILE shows $last was deployed: set TAG=$last (the version running now) and run again"
+    fi
+    log "TAG is the .env.example placeholder: nothing deployed yet (first deploy)"
+    tag=""
+  fi
+  printf '%s\n' "$tag"
 }
 
 # env_set KEY VALUE: replace (or append) KEY=VALUE in the env file atomically, keeping mode 0600.

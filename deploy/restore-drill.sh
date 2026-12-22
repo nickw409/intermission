@@ -17,8 +17,8 @@ require_env_file
 acquire_lock restore-drill 14400
 require_data_dirs backups reports artifacts
 
-tag="${1:-$(env_get TAG)}"
-[[ -n "$tag" ]] || die "no TAG in $ENV_FILE and no SHA given"
+tag="${1:-$(running_tag)}"
+[[ -n "$tag" ]] || die "nothing deployed yet (no TAG in $ENV_FILE, or its .env.example placeholder) and no SHA given"
 tag="$(short_sha "$tag")"
 images_present "$tag" || die "images for $tag are missing (deploy/build.sh $tag)"
 

@@ -37,7 +37,9 @@ local-build fallback. It stops, deploying nothing:
 - if no commit in the window qualifies,
 - if the commit it found is not newer than the running `TAG` (older, or on another line of
   history), or the running `TAG` is not a commit in this clone (`git fetch`): a rollback names
-  its SHA,
+  its SHA. The `.env.example` placeholder `TAG=0000000` is not refused: it means nothing is
+  deployed yet, unless `deploy/history` lists a deploy (then `deploy/.env` was re-created on a
+  running host: set `TAG` to the SHA the error names),
 - if the commit's images are not in the registry, or fail verification.
 
 Images already loaded on the host under that SHA (from an earlier release, a named-SHA local build

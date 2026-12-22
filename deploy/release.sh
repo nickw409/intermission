@@ -35,11 +35,7 @@ require_data_dirs db exports posters reports artifacts
 # most 2 minutes rather than queueing behind a long retrain.
 acquire_lock release "${RELEASE_LOCK_WAIT:-120}"
 
-previous="$(env_get TAG)"
-if [[ "$previous" == "$TAG_PLACEHOLDER" ]]; then
-  log "TAG is the .env.example placeholder: nothing deployed yet (first deploy)"
-  previous=""
-fi
+previous="$(running_tag)"
 image_args=()
 if [[ $# -eq 0 ]]; then
   # No SHA: the newest commit on main whose ci.yml and release.yml push runs passed. Its images
