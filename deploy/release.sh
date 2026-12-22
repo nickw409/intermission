@@ -16,6 +16,8 @@
 # re-checks it. Exits non-zero on any failure.
 # shellcheck source=lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+# From an account outside the docker group, re-run this same command as the deploy user.
+run_as_deploy_user "$DEPLOY_DIR/release.sh" "$@"
 
 HISTORY="$HISTORY_FILE"
 rollback=1
@@ -33,7 +35,7 @@ require_data_dirs db exports posters reports artifacts
 # most 2 minutes rather than queueing behind a long retrain.
 acquire_lock release "${RELEASE_LOCK_WAIT:-120}"
 
-previous="$(env_get TAG)"
+previous="$(running_tag)"
 image_args=()
 if [[ $# -eq 0 ]]; then
   # No SHA: the newest commit on main whose ci.yml and release.yml push runs passed. Its images

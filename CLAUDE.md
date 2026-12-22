@@ -68,14 +68,21 @@ The site is live (as of 2026-11-12). It went public through Tailscale Funnel on 
     - If a task needs its own branch, create it in your own worktree (`git worktree add`), never in the shared checkout.
     - If an operation would need a branch switch, stop and ask.
     - **Keep its `main` current.** Run `git pull --ff-only origin main` in the shared checkout when you start a session and after you merge a PR. This is the one allowed command that moves its `HEAD`. If the pull refuses (local commits, or an incoming change touches an uncommitted file), stop and tell the owner. Never merge, rebase, reset or stash to force it.
-    - Sessions load this file, and agents read code for context, from the shared checkout, so a stale `main` means stale rules. When the exact current version matters, read it with `git fetch origin` and `git show origin/main:<path>`, and start new worktrees from `origin/main`.
+    - Sessions load this file, and agents read code for context, from the shared checkout, so a stale `main` means stale rules. When the exact current version matters, read it with `git fetch origin` and `git show origin/main:<path>`, and start new worktrees from `origin/dev` (from `origin/main` only for an urgent fix, rule 14).
     - Pulling doesn't rebuild anything: binaries in its `build/` can lag `main`. Rebuild before borrowing them (for example for the integration tests).
-14. **Merging PRs.**
-    - Agents may merge a PR once every CI check passes on its current head commit. Never use `--admin`, `--auto`, or any other way around a failing or pending check.
+14. **Branches and merging.** `dev` is the integration branch; `main` is what ships (every push to `main` publishes signed images, and `deploy/release.sh` deploys from `main`).
+    - Every PR targets `dev`: `gh pr create --base dev` (the default branch is still `main`, so always pass `--base`). Dependabot's routine updates target `dev` too.
+    - **Into `dev`:** agents may merge once the work is done and its reviews have passed, without waiting for CI. CI still runs on the PR: check its result after merging, and fix anything it finds on `dev` before other work.
+    - **Into `main`, only two kinds of PR:**
+      - a **promotion**, `dev` → `main` (`gh pr create --base main --head dev`), opened when the owner wants a deploy or asks for one;
+      - an **urgent fix** (a security fix, or a broken `main`), from its own branch started at `origin/main`. Dependabot security updates also target `main`.
+
+      These merge only once every CI check passes on their current head commit. Never use `--admin`, `--auto`, or any other way around a failing or pending check. If such a PR is behind `main`, bring its branch up to date with a merge (for a promotion: merge `main` into `dev`, below), push, and wait for CI on the new head.
+    - **After anything merges into `main` other than a promotion,** merge `main` back into `dev` with a PR (`gh pr create --base dev --head main`), so `dev` never falls behind.
     - Merge with `gh pr merge <n> --merge` (merge commits, never squash or rebase) and without `--delete-branch`.
     - Run `gh pr merge` as a command on its own: no `&&`, `;` or pipes, and nothing else in the same call. Only then does the owner's allow rule for it apply. Bundled with other commands, the merge goes to the permission check and can be blocked.
-    - If the branch is behind `main`, merge `origin/main` into it inside its worktree, push, and wait for CI on the new head. Never rebase or force-push a pushed branch.
-    - Delete a branch only after `gh pr view <n> --json state` reports `MERGED`. Deleting the remote branch of an open PR closes the PR. Never chain cleanup after `gh pr merge` with `;`. Check the state first, then remove the worktree, the local branch and the remote branch.
+    - Never rebase or force-push a pushed branch. If a branch is behind its base, merge the base into it inside its worktree.
+    - Delete a branch only after `gh pr view <n> --json state` reports `MERGED`. Deleting the remote branch of an open PR closes the PR. Never chain cleanup after `gh pr merge` with `;`. Check the state first, then remove the worktree, the local branch and the remote branch. Never delete `dev` or `main`.
 
 ## Layout
 
@@ -112,7 +119,7 @@ docker compose -f deploy/compose.yaml -f deploy/compose.dev.yaml up
 
 - **Data:** use `ml-latest-small` for development and tests. Run ml-32m jobs with release builds only, one at a time, queued in `docs/plans/jobs.md`.
 - **Parallel agents:** each one works in its own git worktree and `build/` dir. Run at most 4 concurrent coding agents on this host (8 cores), with at most 3 of them building C++.
-- **Reviews:** a task is done when its gates pass locally and in CI. Each task gets a `code-reviewer` pass and a `test-validator` pass on its gate tests. `security-auditor` reviews the auth, API, model-service and deploy work.
+- **Reviews:** a task is done when its gates pass locally and in CI (for a PR into `dev`, CI may finish after the merge: rule 14). Each task gets a `code-reviewer` pass and a `test-validator` pass on its gate tests. `security-auditor` reviews the auth, API, model-service and deploy work.
 - **Doc naming:** kebab-case under `docs/`; date-prefixed plans (`YYYY-MM-DD-name.md`); numbered ADRs (`docs/adr/0001-name.md`). No spaces or non-ASCII characters in filenames.
 - **Commits:** do not mention Claude, AI or any assistant, and add no Co-authored-by trailers.
 - **Owner-only actions:** Tailscale Funnel setup, the TMDB API key, the GitHub remote, switching `signup_mode` to `open`. Prepare runbooks for these; don't run them.

@@ -2,6 +2,17 @@
 
 Every production change is one image set, tagged with a short git SHA, deployed by one command.
 Commands run from the repo root on the host, as the deploy user (a member of the `docker` group).
+`release.sh` can also be started from an admin account outside that group: when Docker refuses it
+with "permission denied", it re-runs the same command as the deploy user through `sudo -u deploy`
+(asking for your sudo password). Don't start it with `sudo` yourself: as root it reaches Docker
+directly, runs as root and leaves root-owned files (`deploy/.env`, `deploy/history`) that the
+deploy user's jobs can no longer read.
+
+`sudo` resets the environment, so overrides (`RECS_*`, `RELEASE_LOCK_WAIT`, `DOCKER_HOST`) do not
+reach the re-run; with `DOCKER_HOST` or `DOCKER_CONTEXT` set it stops instead of switching. Pass
+overrides as the deploy user yourself, from the repo root:
+`sudo -u deploy -H env RELEASE_LOCK_WAIT=600 deploy/release.sh`. `RECS_DEPLOY_USER` names a deploy
+user other than `deploy`; it must exist, be in the `docker` group and not be root.
 
 ## Routine deploy
 
@@ -26,7 +37,9 @@ local-build fallback. It stops, deploying nothing:
 - if no commit in the window qualifies,
 - if the commit it found is not newer than the running `TAG` (older, or on another line of
   history), or the running `TAG` is not a commit in this clone (`git fetch`): a rollback names
-  its SHA,
+  its SHA. The `.env.example` placeholder `TAG=0000000` is not refused: it means nothing is
+  deployed yet, unless `deploy/history` lists a deploy (then `deploy/.env` was re-created on a
+  running host: set `TAG` to the SHA the error names),
 - if the commit's images are not in the registry, or fail verification.
 
 Images already loaded on the host under that SHA (from an earlier release, a named-SHA local build
@@ -47,7 +60,8 @@ applies when nothing is published.
 2. runs the new image's `recs-model --check` against the artifact `CURRENT` points at (see
    "Retrain detection" below) and **stops, changing nothing,** if it would not load or the check
    cannot run,
-3. writes `TAG=<sha>` to `deploy/.env`,
+3. writes `TAG=<sha>` to `deploy/.env` (never edit it by hand to deploy; the `.env.example`
+   placeholder `0000000` counts as nothing deployed yet),
 4. `docker compose up -d caddy api model`, then checks that all three run the new tag,
 5. waits up to 120 s for `/healthz` through Caddy,
 6. runs `deploy/smoke.sh` (healthz, SPA headers, login as the smoke account, `/api/me`,
@@ -81,11 +95,12 @@ keyless signing. The packages are public, so the host needs **no GitHub credenti
    trigger `push`, built from exactly `<sha>`, logged in Rekor,
 4. tags all five `intermission-<name>:<sha>` only when every one verifies.
 
-On any failure nothing is tagged and the pulled references are removed. Two kinds of failure are
-handled differently:
+On any failure nothing is tagged and the pulled references are removed. Failures are
+handled by kind:
 
 | `fetch-images.sh` exit | Meaning | `release.sh` |
 |---|---|---|
+| 1, error | No permission to reach the Docker daemon (not the deploy user, or not in the `docker` group), an unknown commit, or another unexpected failure | **Stops**, no local build |
 | 2, not available | Not published (yet), a package not public, the pull output had no single digest, or no network | Builds locally with `build.sh` |
 | 3, **REFUSED** | Published images that fail verification: unsigned, another signer or commit, tampered | **Stops** before any change, writes `image_verify` status 1, which fires **ImageVerifyRefused** (`page`) |
 
@@ -231,7 +246,9 @@ at an older artifact (keep the previous artifact until the new one has been live
    (`https://intermission.<tailnet-name>.ts.net`), `SMOKE_PASSWORD` (long, random),
    `GRAFANA_ADMIN_PASSWORD`. The TMDB key is added by the owner (`rotate-tmdb-key.md`).
 5. Get MovieLens into `data/raw/` (`tools/download_movielens.sh ml-32m`), build the images
-   (`deploy/build.sh <sha>`), set `TAG=<sha>` in `deploy/.env`, then build the first artifact:
+   (`deploy/build.sh <sha>`), set `TAG=<sha>` in `deploy/.env` (only so the `compose run train`
+   commands below use those images: `release.sh` needs no hand-set TAG, and treats the
+   `.env.example` placeholder `TAG=0000000` as "nothing deployed yet"), then build the first artifact:
 
    ```bash
    docker compose -f deploy/compose.yaml run --rm train ingest --dataset ml-32m

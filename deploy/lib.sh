@@ -6,7 +6,7 @@ umask 077
 # Fail loudly: name the script and line of any command that fails.
 trap 'printf "%s ERROR: %s:%s: command failed (exit %s): %s\n" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${BASH_SOURCE[0]:-$0}" "$LINENO" "$?" "$BASH_COMMAND" >&2' ERR
 
-DEPLOY_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+DEPLOY_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 REPO_DIR="$(cd "$DEPLOY_DIR/.." && pwd)"
 ENV_FILE="${RECS_ENV_FILE:-$DEPLOY_DIR/.env}"
 # Deploy history (last 5 SHAs, release.sh). Overridable so test drills never touch the real one.
@@ -14,9 +14,43 @@ ENV_FILE="${RECS_ENV_FILE:-$DEPLOY_DIR/.env}"
 HISTORY_FILE="${RECS_HISTORY_FILE:-$DEPLOY_DIR/history}"
 COMPOSE_FILE="$DEPLOY_DIR/compose.yaml"
 IMAGES=(api model train web backup)
+# TAG in a fresh deploy/.env (copied from .env.example): no image set has been deployed yet.
+# release.sh treats it like an empty TAG and rewrites it on the first deploy.
+TAG_PLACEHOLDER=0000000
 
 log() { printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >&2; }
 die() { log "ERROR: $*"; exit 1; }
+
+# docker_denied OUTPUT: OUTPUT is Docker's "permission denied" error for the daemon socket (this
+# user is neither root nor in the docker group), as opposed to any other Docker or registry error.
+docker_denied() { [[ "$1" == *"permission denied"*[Dd]ocker* ]]; }
+
+# run_as_deploy_user CMD [ARG...]: only root and the docker group can reach the Docker daemon. When
+# this user is refused (an admin account, say), re-run CMD as the deploy user through sudo, so the
+# script works from any admin shell; sudo still asks for the password and applies its own policy.
+# Any other Docker error is left for the real command to report.
+#
+# The deploy user is RECS_DEPLOY_USER (default deploy). It must exist, not be root (a root run
+# leaves root-owned files the deploy user's jobs cannot read) and be in the docker group. With
+# DOCKER_HOST or DOCKER_CONTEXT set it stops instead: sudo resets the environment, so the re-run
+# would talk to a different daemon. For the same reason, other overrides do not carry over.
+run_as_deploy_user() {
+  local out user="${RECS_DEPLOY_USER:-deploy}"
+  out="$(docker version --format '{{.Server.Version}}' 2>&1)" && return 0
+  docker_denied "$out" || return 0
+  [[ "$user" =~ ^[a-z_][a-z0-9_-]*$ ]] || die "RECS_DEPLOY_USER '$user' is not a user name"
+  if [[ "$(id -un)" == "$user" ]]; then
+    die "$user cannot reach the Docker daemon (permission denied): add $user to the docker group, then log in again"
+  fi
+  id -u -- "$user" >/dev/null 2>&1 || die "cannot reach the Docker daemon (permission denied), and there is no user $user on this host to re-run as (RECS_DEPLOY_USER)"
+  [[ "$(id -u -- "$user")" != 0 ]] || die "RECS_DEPLOY_USER must not be root: run this as the deploy user"
+  [[ " $(id -nG -- "$user") " == *" docker "* ]] || die "cannot reach the Docker daemon (permission denied), and $user is not in the docker group either"
+  if [[ -n "${DOCKER_HOST:-}" || -n "${DOCKER_CONTEXT:-}" ]]; then
+    die "cannot reach the Docker daemon (permission denied) with DOCKER_HOST/DOCKER_CONTEXT set: run this as $user yourself"
+  fi
+  log "no Docker access as $(id -un); re-running as $user (sudo -u $user)"
+  exec sudo -u "$user" -H -- "$@"
+}
 
 # require_env_file: the env file exists, is private (forced to 0600) and holds no placeholder
 # secrets from .env.example. Every script calls it before starting or running any container.
@@ -54,6 +88,24 @@ env_get() {
   local key="$1"
   [[ -f "$ENV_FILE" ]] || return 0
   sed -n "s/^${key}=//p" "$ENV_FILE" | tail -n 1
+}
+
+# running_tag: the image set deployed now, from TAG in the env file; empty when nothing is
+# deployed yet (no TAG, or exactly TAG_PLACEHOLDER). A placeholder while deploy/history lists a
+# deploy means the env file was re-created on a host that already runs a version: stop rather than
+# call it a first deploy, which would skip the "older than running" check and the rollback target.
+running_tag() {
+  local tag last
+  tag="$(env_get TAG)"
+  if [[ "$tag" == "$TAG_PLACEHOLDER" ]]; then
+    if [[ -s "$HISTORY_FILE" ]]; then
+      last="$(tail -n 1 "$HISTORY_FILE" | cut -d' ' -f1)"
+      die "TAG in $ENV_FILE is the .env.example placeholder, but $HISTORY_FILE shows $last was deployed: set TAG=$last (the version running now) and run again"
+    fi
+    log "TAG is the .env.example placeholder: nothing deployed yet (first deploy)"
+    tag=""
+  fi
+  printf '%s\n' "$tag"
 }
 
 # env_set KEY VALUE: replace (or append) KEY=VALUE in the env file atomically, keeping mode 0600.
