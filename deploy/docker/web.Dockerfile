@@ -7,7 +7,7 @@
 # ships a shell, so only its binary is used.
 # Avoid BuildKit-only syntax: the owner's host builds with the classic builder.
 
-FROM node:24.22.2-trixie-slim@sha256:0820eaa85e07d0490446dd01d14707e17e6108a36988cf374899cd057eb3812d AS web
+FROM node:24.23.0-trixie-slim@sha256:83079001d4ca6bf276035aa1c7b819b9542fc87a858a4fdc52ccc014bbf92143 AS web
 ENV NPM_CONFIG_UPDATE_NOTIFIER=false NPM_CONFIG_FUND=false NPM_CONFIG_AUDIT=false
 WORKDIR /src/web
 COPY web/package.json web/package-lock.json ./
@@ -22,9 +22,9 @@ RUN npm run build
 COPY deploy/Caddyfile /out/Caddyfile
 RUN chmod -R a+rX dist && chmod 0644 /out/Caddyfile
 
-FROM caddy:2.11.9@sha256:0c2243efcf437ab7f7a978f1027fcf0d4f9be8a75df27b1b3fbc5dbe0ffa8cf0 AS caddy
+FROM caddy:2.11.9@sha256:ba5419d52b77fc3e52d78418342ed27f009d9d36dbae790d12a5dfbbde1b4ab7 AS caddy
 
-FROM gcr.io/distroless/static-debian13:nonroot@sha256:25ac8f0c3b2334a9eb05452266bd4697864a8c8ef0ef71e5e6480d7f92868329
+FROM gcr.io/distroless/static-debian13:nonroot@sha256:aafe993665bf6200db38a02c11a9351e782a84b6a45e7f33b6695638c88e3931
 ARG GIT_SHA=unknown
 LABEL org.opencontainers.image.title="intermission-web" \
       org.opencontainers.image.source="https://github.com/nickw409/intermission" \

@@ -172,7 +172,7 @@ services:
   prometheus:
     <<: *hardening
     profiles: [monitoring]
-    image: prom/prometheus:v3.16.0-distroless@sha256:e8b8fb0e336fe0affce6f9ea347b11d24975465fd3ba8119420186679c3efd5f
+    image: prom/prometheus:v3.17.0-distroless@sha256:da69494562e9fa47571082e3f58f1441f39c5056095f374105ba71480a32245e
     user: "65532:65532"
     command:
       - --config.file=/etc/prometheus/prometheus.yml
@@ -194,7 +194,7 @@ services:
   grafana:
     <<: *hardening
     profiles: [monitoring]
-    image: grafana/grafana:13.3.0-distroless@sha256:540b8afb775bf34aefce417e4329039daa5d44b6f2fbda6881397b1b247ca7df
+    image: grafana/grafana:13.4.0-distroless@sha256:c8375d4bd9cdcf5c1fb69c501ed108a775df732778a7e1926f8570ab2b64b88c
     user: "472:472"
     environment:
       GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?set GRAFANA_ADMIN_PASSWORD in deploy/.env}
@@ -220,7 +220,7 @@ services:
   node-exporter:
     <<: *hardening
     profiles: [monitoring]
-    image: prom/node-exporter:v1.12.1-distroless@sha256:8c9bac11973b94b59be88d6e11fee4429aa743c8846cdc75d65b18db33f6a106
+    image: prom/node-exporter:v1.13.1-distroless@sha256:eff07245bb583af003f21fb238cea72480a0df30856f0d75337d8ca7ded1f9af
     user: "65532:65532"
     command:
       - --path.rootfs=/host
