@@ -62,6 +62,12 @@ is loaded.
 
 ## Install (once, on the host)
 
+**The quick way:** after deploying a commit that has the firewall (`deploy/release.sh`), run
+`sudo deploy/host-setup.sh` from the checkout. It does steps 1 to 5 below, and the alert delivery
+setup (`monitoring.md`), in the right order, asks before each change, and is safe to re-run.
+`sudo deploy/host-setup.sh --check` reports what is done and changes nothing. The steps below
+are what it does, for reference and for fixing a step by hand.
+
 1. Install nftables, and check the Docker Compose version (2.24 or later recreates a network whose
    options changed; older ones need `docker compose -f deploy/compose.yaml down` once in step 4).
    **Do not enable the stock `nftables.service`:** its `/etc/nftables.conf` begins with
