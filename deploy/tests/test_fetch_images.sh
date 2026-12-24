@@ -273,12 +273,14 @@ done
 # docker stub for images_present: the images exist once $STUB_PRESENT exists.
 mkdir -p "$tmp/bin2"
 printf '#!/usr/bin/env bash\n[[ -e "$STUB_PRESENT" ]]\n' > "$tmp/bin2/docker"
-chmod +x "$tmp/bin2/docker"
+# systemctl stub: the firewall timer is active only with STUB_FW_TIMER set (is-active's exit 3).
+printf '#!/usr/bin/env bash\necho "systemctl $*" >> "$STUB_LOG"\n[[ -n "${STUB_FW_TIMER:-}" ]] || exit 3\n' > "$tmp/bin2/systemctl"
+chmod +x "$tmp/bin2/docker" "$tmp/bin2/systemctl"
 status_file="$tmp/data/ops/textfile/intermission_job_image_verify.prom"
 run_obtain() {
   : > "$tmp/log"; rm -f "$tmp/present" "$status_file"
   out="$(env PATH="$tmp/bin2:$PATH" STUB_LOG="$tmp/log" STUB_PRESENT="$tmp/present" \
-    RECS_DATA_DIR="$tmp/data" RECS_ENV_FILE="$tmp/no-env" "$@" \
+    RECS_DATA_DIR="$tmp/data" RECS_ENV_FILE="$tmp/no-env" RECS_FW_STATE="$tmp/no-fw-state" "$@" \
     bash -c "source '$repo/deploy/lib.sh'; obtain_images HEAD" 2>&1)"
   rc=$?
 }
@@ -286,7 +288,7 @@ calls() { tr '\n' ' ' < "$tmp/log"; }
 
 : > "$tmp/log"; touch "$tmp/present"
 out="$(env PATH="$tmp/bin2:$PATH" STUB_LOG="$tmp/log" STUB_PRESENT="$tmp/present" RECS_DATA_DIR="$tmp/data" \
-  RECS_ENV_FILE="$tmp/no-env" bash -c "source '$repo/deploy/lib.sh'; obtain_images HEAD" 2>&1)"; rc=$?
+  RECS_ENV_FILE="$tmp/no-env" RECS_FW_STATE="$tmp/no-fw-state" bash -c "source '$repo/deploy/lib.sh'; obtain_images HEAD" 2>&1)"; rc=$?
 [[ $rc -eq 0 && -z "$(calls)" ]] && ok "already present: neither fetch nor build" || bad "rc=$rc calls=$(calls)"
 
 run_obtain
@@ -296,7 +298,7 @@ grep -q 'intermission_job_last_status{task="image_verify"} 0' "$status_file" 2>/
   && ok "image_verify status cleared" || bad "image_verify status not 0"
 
 run_obtain STUB_fetch_images_RC=2
-[[ $rc -eq 0 && "$(calls)" == "fetch-images build " ]] && ok "not available: fell back to build" || bad "rc=$rc calls=$(calls)"
+[[ $rc -eq 0 && "$(calls)" == "fetch-images systemctl is-active --quiet intermission-firewall.timer build " ]] && ok "not available: fell back to build" || bad "rc=$rc calls=$(calls)"
 grep -q "images for $rtag: not available from the registry; building locally" <<<"$out" && ok "fallback logged" || bad "not logged: $out"
 
 run_obtain STUB_fetch_images_RC=3
@@ -310,6 +312,81 @@ run_obtain STUB_fetch_images_RC=1
 
 run_obtain STUB_fetch_images_RC=2 STUB_build_RC=1
 [[ $rc -ne 0 ]] && ok "not available and build fails: exit non-zero" || bad "exit 0"
+
+echo "== the host firewall is loaded: no local build, a clear reason instead (#183)"
+# firewall.sh apply leaves its state file; the firewall gives build steps no way out.
+touch "$tmp/fw-state"
+run_obtain STUB_fetch_images_RC=2 RECS_FW_STATE="$tmp/fw-state"
+[[ $rc -eq 1 ]] && ok "exit 1" || bad "exit $rc"
+[[ "$(calls)" == "fetch-images " ]] && ok "build.sh never run" || bad "calls=$(calls)"
+grep -q 'host firewall' <<<"$out" && ok "names the host firewall" || bad "no reason: $out"
+grep -q 'release workflow' <<<"$out" && ok "says to publish the images" || bad "no way forward: $out"
+grep -q 'run deploy/release.sh <sha> again' <<<"$out" && ok "says a registry blip only needs a retry" || bad "no retry hint: $out"
+grep -q 'building locally' <<<"$out" && bad "claims to build locally: $out" || ok "does not claim a build"
+run_obtain RECS_FW_STATE="$tmp/fw-state"
+[[ $rc -eq 0 && "$(calls)" == "fetch-images " ]] && ok "verified images still deploy under the firewall" || bad "rc=$rc calls=$(calls)"
+grep -q 'release.sh <sha> again' <<<"$out" && bad "a deploy that worked printed the refusal" || ok "no refusal on a verified deploy"
+
+# Removed by hand but its timer still running: it would be back within 15 minutes, mid-build.
+run_obtain STUB_fetch_images_RC=2 STUB_FW_TIMER=1
+[[ $rc -eq 1 && "$(calls)" == "fetch-images systemctl is-active --quiet intermission-firewall.timer " ]] \
+  && ok "timer active: no build" || bad "timer active: rc=$rc calls=$(calls)"
+grep -q "timer is active" <<<"$out" && ok "timer active: says why" || bad "timer active: $out"
+run_obtain STUB_fetch_images_RC=2
+grep -q '^systemctl is-active --quiet intermission-firewall.timer$' "$tmp/log" && ok "asks about the timer" || bad "timer never checked"
+[[ $rc -eq 0 ]] && grep -q '^build$' "$tmp/log" && ok "no firewall, no timer: builds" || bad "no firewall: rc=$rc calls=$(calls)"
+
+# Both must look for the state file where firewall.sh writes it by default.
+fw_state="$(sed -n 's/^STATE="\${RECS_FW_STATE:-\(.*\)}"$/\1/p' "$here/firewall.sh")"
+lib_state="$(sed -n 's/^  local state="\${RECS_FW_STATE:-\([^}]*\)}".*$/\1/p' "$here/lib.sh")"
+[[ -n "$fw_state" && "$fw_state" == "$lib_state" ]] && ok "lib.sh looks where firewall.sh writes ($fw_state)" \
+  || bad "state file: firewall.sh '$fw_state', lib.sh '$lib_state'"
+
+echo "== build.sh under the host firewall"
+# The no-firewall case runs the real build.sh, which adds (and removes) a worktree of this
+# repository; after a killed run, `git worktree prune` clears a stale entry.
+mkdir -p "$tmp/bin3"
+cat > "$tmp/bin3/docker" <<'EOF'
+#!/usr/bin/env bash
+# Records every call. The images exist only once $STUB_PRESENT exists, except for build.sh's
+# closing summary (inspect --format), which always succeeds.
+printf '%s\n' "$*" >> "$STUB_LOG"
+[[ "$1 $2" == "image inspect" && "$*" != *--format* && ! -e "${STUB_PRESENT:-/nonexistent}" ]] && exit 1
+exit 0
+EOF
+# git: logged, then the real one (build.sh's cleanup trap removes its worktree again, so only
+# the log can tell whether one was made).
+printf '#!/usr/bin/env bash\nprintf "git %%s\\n" "$*" >> "$STUB_LOG"\nexec %q "$@"\n' "$(command -v git)" > "$tmp/bin3/git"
+cp "$tmp/bin2/systemctl" "$tmp/bin3/systemctl"
+chmod +x "$tmp/bin3/docker" "$tmp/bin3/git"
+run_build() {
+  : > "$tmp/log"
+  out="$(env PATH="$tmp/bin3:$PATH" STUB_LOG="$tmp/log" RECS_ENV_FILE="$tmp/no-env" TMPDIR="$tmp" "$@" \
+    "$here/build.sh" "${build_args[@]}" 2>&1)"
+  rc=$?
+}
+build_args=("$full")
+run_build RECS_FW_STATE="$tmp/fw-state"
+[[ $rc -eq 1 ]] && ok "exit 1" || bad "exit $rc: $out"
+grep -q '^build ' "$tmp/log" && bad "ran docker build" || ok "no docker build"
+grep -q '^git .*worktree add' "$tmp/log" && bad "a worktree was made" || ok "no worktree made"
+grep -q 'host firewall' <<<"$out" && ok "names the host firewall" || bad "no reason: $out"
+run_build RECS_FW_STATE="$tmp/no-fw-state" STUB_FW_TIMER=1
+[[ $rc -eq 1 ]] && ok "timer active: exit 1" || bad "timer active: exit $rc: $out"
+grep -q '^build \|^git .*worktree add' "$tmp/log" && bad "timer active: went on to build" || ok "timer active: no worktree, no build"
+touch "$tmp/present"
+run_build RECS_FW_STATE="$tmp/fw-state" STUB_PRESENT="$tmp/present"
+[[ $rc -eq 0 ]] && ok "images already there: exit 0 under the firewall" || bad "images there: exit $rc: $out"
+grep -q 'already exist' <<<"$out" && ok "images already there: says so" || bad "images there: $out"
+build_args=(--force "$full")
+run_build RECS_FW_STATE="$tmp/fw-state" STUB_PRESENT="$tmp/present"
+[[ $rc -eq 1 ]] && ok "--force under the firewall: exit 1" || bad "--force: exit $rc"
+grep -q '^build ' "$tmp/log" && bad "--force: ran docker build" || ok "--force: no docker build"
+rm -f "$tmp/present"; build_args=("$full")
+run_build RECS_FW_STATE="$tmp/no-fw-state"
+[[ $rc -eq 0 ]] && ok "no firewall: builds" || bad "no firewall: exit $rc: $out"
+grep -q '^git .*worktree add' "$tmp/log" && ok "no firewall: worktree made (the wrapper sees it)" || bad "no firewall: no worktree add logged"
+[[ "$(grep -c '^build ' "$tmp/log")" -eq 5 ]] && ok "no firewall: 5 docker builds" || bad "builds: $(grep -c '^build ' "$tmp/log")"
 
 if [[ $fails -gt 0 ]]; then
   echo "$fails check(s) failed" >&2

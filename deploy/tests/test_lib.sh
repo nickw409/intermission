@@ -210,6 +210,11 @@ grep -qx continued <<<"$out" && ! grep -q SUDO <<<"$out" && ok "registry 'denied
 out="$(rad STUB_INFO_RC=1 STUB_INFO_OUT="$denied")"
 grep -qxF "$sudo_line" <<<"$out" && ! grep -qx continued <<<"$out" \
   && ok "permission denied: re-runs the same command, arguments intact, as deploy" || bad "re-run case: $out"
+# build.sh does the same from an admin shell (the lift steps in deploy.md run it there).
+out="$(env -u DOCKER_HOST -u DOCKER_CONTEXT -u RECS_DEPLOY_USER PATH="$tmp/rbin:$PATH" STUB_INFO_RC=1 \
+  STUB_INFO_OUT="$denied" "$here/build.sh" --force HEAD 2>&1)"
+grep -qxF "SUDO [-u] [deploy] [-H] [--] [$here/build.sh] [--force] [HEAD]" <<<"$out" \
+  && ok "build.sh: re-runs itself as deploy" || bad "build.sh re-run: $out"
 grep -q "re-running as deploy" <<<"$out" && ok "re-run logged" || bad "re-run not logged: $out"
 # expect_refused LABEL PATTERN [VAR=value...]: exits 1 with PATTERN in the message, never runs sudo.
 expect_refused() {
