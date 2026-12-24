@@ -149,28 +149,47 @@ checkout_managed() { [[ "${RECS_RELEASE_CHECKOUT:-on}" != off ]]; }
 # run by the checkout that brings it in) and without replace refs (a full id means that commit).
 git_repo() { GIT_NO_REPLACE_OBJECTS=1 git -c core.hooksPath=/dev/null -C "$REPO_DIR" "$@"; }
 
-# checkout_conflicts GIT DIR FROM TO: print the paths of work tree DIR that checking out commit TO
-# over commit FROM would replace or delete although FROM does not track them. git refuses to
-# overwrite an untracked file, but silently replaces or deletes an ignored one, and deploy/.env,
-# deploy/history and the data are ignored. GIT is the git command to use (a function such as
-# git_repo); FROM is HEAD, or the commit HEAD is at. Covers a file TO adds where one is already,
-# a file TO adds under a path that is an untracked file (git deletes it to make the directory),
-# and a tracked directory TO turns into a file while it holds untracked files.
+# checkout_conflicts GIT DIR FROM TO: print what of work tree DIR checking out commit TO over
+# commit FROM would replace or delete although FROM does not track it, or that git status does
+# not show. git refuses to overwrite an untracked file, but silently replaces or deletes an
+# ignored one, and deploy/.env, deploy/history and the data are ignored. GIT is the git command
+# to use (a function such as git_repo); FROM is HEAD. It covers:
+#   - a file TO adds where one is already there (TO may add it under a path FROM tracks as a
+#     file or symlink: git replaces that path, so nothing there is untracked);
+#   - a file TO adds under a path that is an untracked file or symlink (git deletes it to make
+#     the directory, or would follow the link);
+#   - a tracked directory TO turns into a file while it holds untracked files;
+#   - local edits hidden from git status (skip-worktree, assume-unchanged), which a checkout loses.
+# A git command that fails is reported too, never read as "nothing in the way".
 checkout_conflicts() {
-  local gitf="$1" dir="$2" from="$3" to="$4" p q
+  local gitf="$1" dir="$2" from="$3" to="$4" p q t list flags out replaced
+  list="$(mktemp)" flags="$(mktemp)"
+  if ! "$gitf" diff -z --name-only --no-renames --diff-filter=A "$from" "$to" > "$list" \
+     || ! "$gitf" ls-files -v -z > "$flags"; then
+    rm -f "$list" "$flags"; printf '%s\n' "(git failed: cannot tell what is in the way)"; return 0
+  fi
+  while IFS= read -r -d '' p; do
+    [[ "$p" == S\ * || "$p" == [a-z]\ * ]] && printf '%s\n' "${p#? } (local change hidden from git status)"
+  done < "$flags"
   while IFS= read -r -d '' p; do
     if [[ "$("$gitf" cat-file -t "$from:$p" 2>/dev/null)" == tree ]]; then
-      [[ -z "$("$gitf" ls-files --others -- "$p")" ]] || printf '%s\n' "$p/"
+      out="$("$gitf" ls-files --others -- ":(literal)$p")" || out="(git ls-files failed)"
+      [[ -z "$out" ]] || printf '%s\n' "$p/"
       continue
     fi
-    if [[ -e "$dir/$p" || -L "$dir/$p" ]]; then printf '%s\n' "$p"; continue; fi
-    q="$p"
+    # Parents, from the nearest up to the first one FROM tracks.
+    q="$p" replaced=0
     while [[ "$q" == */* ]]; do
       q="${q%/*}"
-      [[ -z "$("$gitf" cat-file -t "$from:$q" 2>/dev/null)" ]] || break   # tracked: git's to change
-      if [[ -L "$dir/$q" || ( -e "$dir/$q" && ! -d "$dir/$q" ) ]]; then printf '%s\n' "$q"; break; fi
+      t="$("$gitf" cat-file -t "$from:$q" 2>/dev/null || true)"
+      [[ "$t" == tree ]] && break
+      if [[ -n "$t" ]]; then replaced=1; break; fi   # a tracked file or symlink: git replaces it
+      if [[ -L "$dir/$q" || ( -e "$dir/$q" && ! -d "$dir/$q" ) ]]; then printf '%s\n' "$q"; replaced=1; break; fi
     done
-  done < <("$gitf" diff -z --name-only --no-renames --diff-filter=A "$from" "$to")
+    (( replaced )) && continue
+    if [[ -e "$dir/$p" || -L "$dir/$p" ]]; then printf '%s\n' "$p"; fi
+  done < "$list"
+  rm -f "$list" "$flags"
 }
 
 # require_clean_checkout: release.sh may move the checkout: this user owns it (git refuses

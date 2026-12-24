@@ -59,6 +59,7 @@ EOF
 printf 'deploy/history\ndeploy/ops.lock\ndeploy/local.secret\ndeploy/local.state\n*.cache\n' > "$tmp/seed/.gitignore"
 mkdir -p "$tmp/seed/deploy/dirfile" && echo a > "$tmp/seed/deploy/dirfile/a"   # B makes it a file
 echo "# only in A" > "$tmp/seed/deploy/only-in-a.yml"                           # B deletes it
+mkdir -p "$tmp/seed/confsrc" && echo x > "$tmp/seed/confsrc/x" && ln -s ../confsrc "$tmp/seed/deploy/conf"   # B: a directory
 echo "# compose A" > "$tmp/seed/deploy/compose.yaml"
 chmod 755 "$tmp/seed/deploy/"*.sh
 g -C "$tmp/seed" add -A && g -C "$tmp/seed" commit -qm A
@@ -68,7 +69,9 @@ padded 224 > "$tmp/seed/deploy/release.sh"
 echo "# new in B" > "$tmp/seed/deploy/new-in-b.yml"   # files B adds (see "in the way")
 echo "# from B" > "$tmp/seed/deploy/local.secret"     # ignored: tracked by B only by force
 mkdir -p "$tmp/seed/deploy/local.state" && echo x > "$tmp/seed/deploy/local.state/x"   # under an ignored path
-git -C "$tmp/seed" rm -rq deploy/dirfile deploy/only-in-a.yml && echo "now a file" > "$tmp/seed/deploy/dirfile"
+git -C "$tmp/seed" rm -rq deploy/dirfile deploy/only-in-a.yml deploy/conf && echo "now a file" > "$tmp/seed/deploy/dirfile"
+mkdir -p "$tmp/seed/deploy/conf" && echo x > "$tmp/seed/deploy/conf/x"   # was a symlink to ../confsrc
+mkdir -p "$tmp/seed/deploy/space dir" && echo s > "$tmp/seed/deploy/space dir/x y.yml"
 g -C "$tmp/seed" add -A && g -C "$tmp/seed" add -f deploy/local.secret deploy/local.state/x && g -C "$tmp/seed" commit -qm B
 B="$(git -C "$tmp/seed" rev-parse HEAD)"
 g -C "$tmp/seed" push -q "$tmp/origin.git" HEAD:main
@@ -115,6 +118,7 @@ case " \$* " in
   *" checkout "*) if [[ "\${STUB_GIT_FAIL:-}" == checkout && " \$* " != *" --force "* ]]; then
                     echo "# half-written" >> "\$STUB_REPO/deploy/compose.yaml"; exit 1; fi ;;
   *" status "*) [[ "\${STUB_GIT_FAIL:-}" != status ]] || exit 128 ;;
+  *" diff "*) [[ "\${STUB_GIT_FAIL:-}" != diff ]] || exit 128 ;;
 esac
 exec $(command -v git) "\$@"
 EOF
@@ -318,6 +322,39 @@ for f in new-in-b.yml local.secret local.state dirfile/x.cache; do
   [[ "$(cat "$tmp/repo/deploy/$f")" == "# local, keep" ]] && ok "$f: kept" || bad "$f: replaced"
   grep -q "deploy/${f%%/*}" <<<"$out" && ok "$f: named" || bad "$f: out: $out"
 done
+
+echo "== in B's way through a path with spaces, or an untracked symlinked directory: refused"
+host
+echo keep > "$tmp/repo/deploy/space dir"   # a file where B needs a directory
+rel "$B"
+[[ $rc -ne 0 && "$(head_)" == "$A" ]] && ok "spaces: refused" || bad "spaces: rc=$rc head=$(head_)"
+grep -q 'deploy/space dir' <<<"$out" && ok "spaces: named" || bad "spaces: out: $out"
+host
+mkdir -p "$tmp/elsewhere" && ln -s "$tmp/elsewhere" "$tmp/repo/deploy/space dir"
+rel "$B"
+[[ $rc -ne 0 && "$(head_)" == "$A" && -z "$(ls -A "$tmp/elsewhere")" ]] && ok "symlinked directory: refused, nothing written through it" || bad "rc=$rc head=$(head_) elsewhere: $(ls -A "$tmp/elsewhere")"
+
+echo "== a local change hidden from git status (skip-worktree): refused, kept"
+host
+git -C "$tmp/repo" update-index --skip-worktree deploy/compose.yaml
+echo "# hidden edit" >> "$tmp/repo/deploy/compose.yaml"
+rel "$B"
+[[ $rc -ne 0 && "$(head_)" == "$A" ]] && ok "refused" || bad "rc=$rc head=$(head_)"
+grep -q 'hidden edit' "$tmp/repo/deploy/compose.yaml" && ok "edit kept" || bad "edit lost"
+grep -q 'hidden from git status' <<<"$out" && ok "says why" || bad "out: $out"
+
+echo "== git diff fails during the check: refused, never read as nothing in the way"
+host
+rel "$B" -- PATH="$tmp/gitwrap:$tmp/bin:$PATH" STUB_GIT_FAIL=diff
+[[ $rc -ne 0 && "$(head_)" == "$A" ]] && ok "refused" || bad "rc=$rc head=$(head_)"
+grep -q 'git failed' <<<"$out" && ok "says why" || bad "out: $out"
+
+echo "== a tracked symlink B makes a directory: allowed (B over A above), and back"
+host
+rel "$B"
+[[ $rc -eq 0 && -d "$tmp/repo/deploy/conf" && ! -L "$tmp/repo/deploy/conf" ]] && ok "deploy/conf is a directory" || bad "rc=$rc: $out"
+rel "$A"
+[[ $rc -eq 0 && -L "$tmp/repo/deploy/conf" ]] && ok "and back: a symlink again" || bad "rc=$rc: $out"
 
 echo "== a tracked directory that B makes a file, with nothing untracked in it: allowed"
 host

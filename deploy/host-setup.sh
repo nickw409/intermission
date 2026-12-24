@@ -204,13 +204,18 @@ if [[ "$head" == "$tag_commit" ]]; then
 elif git_ merge-base --is-ancestor HEAD "$tag_commit" && git_ merge-base --is-ancestor "$tag_commit" refs/remotes/origin/main; then
   # deploy/release.sh puts the checkout at the commit it deploys; a host deployed before it did
   # can be behind. Moved the same way (detached at TAG), as the checkout's owner.
+  in_way="$(checkout_conflicts git_ "$REPO_DIR" HEAD "$tag_commit" | paste -sd' ')"
+  in_way_msg="checking out $tag would replace or delete files the checkout does not track (untracked or ignored), or lose a hidden local change: $in_way; move them away first"
   if [[ "$mode" == check ]]; then
     todo "the checkout (${head:0:7}) is behind the deployed version $tag: git checkout --detach $tag"
+    [[ -z "$in_way" ]] || todo "$in_way_msg"
   else
-    in_way="$(checkout_conflicts git_ "$REPO_DIR" HEAD "$tag_commit" | paste -sd' ')"
-    [[ -z "$in_way" ]] || die "checking out $tag would replace or delete files the checkout does not track (untracked or ignored): $in_way; move them away first"
+    [[ -z "$in_way" ]] || die "$in_way_msg"
     ask "The checkout (${head:0:7}) is behind the deployed version $tag. Check out $tag (as $REPO_OWNER)?" \
       || die "stopped: the checkout must be at the deployed version"
+    # Again: the tree may have changed while the question waited.
+    in_way="$(checkout_conflicts git_ "$REPO_DIR" HEAD "$tag_commit" | paste -sd' ')"
+    [[ -z "$in_way" ]] || die "checking out $tag would replace or delete files the checkout does not track (untracked or ignored), or lose a hidden local change: $in_way; move them away first"
     git_ -c advice.detachedHead=false checkout --quiet --detach "$tag_commit"
     note "updated; running the updated host-setup.sh"
     exec "$DEPLOY_DIR/host-setup.sh" "$@"
