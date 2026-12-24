@@ -340,7 +340,9 @@ require_build_network() {
   local state="${RECS_FW_STATE:-/run/intermission-firewall.nft}" why
   if [[ -e "$state" ]]; then
     why="the host firewall is loaded ($state) and gives build steps no way out"
-  elif command -v systemctl >/dev/null && systemctl is-active --quiet intermission-firewall.timer; then
+  # Without systemd (WSL, CI containers) systemctl fails: the build may go on. The state file
+  # above is the main check; this one catches a firewall removed by hand with its timer running.
+  elif command -v systemctl >/dev/null && systemctl is-active --quiet intermission-firewall.timer 2>/dev/null; then
     why="the host firewall's timer is active and would load the firewall again part-way through the build"
   else
     return 0

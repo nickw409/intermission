@@ -7,7 +7,8 @@
 #
 # The build always runs in a temporary `git worktree` of the commit, so local edits never leak
 # into an image and the tag always matches the source. Idempotent: existing images are kept.
-# Set BUILD_JOBS (default 3) to change C++ build parallelism. Refuses to start while the host
+# Set BUILD_JOBS (default 3) to change C++ build parallelism (run as the deploy user: the re-run
+# from an admin shell drops the environment). Refuses to start while the host
 # firewall is loaded (deploy/firewall.sh): its build steps could not reach the internet.
 # shellcheck source=lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"

@@ -167,12 +167,17 @@ production host every release needs a published image set:
    to `main` itself, so it has no `release` run). Lift the firewall for the build. While it is
    lifted, no container is kept off the LAN, the
    live recs-api included, and no alert notices, so keep it short. Stop the timer too: it
-   re-applies the rules every 15 minutes, which would cut a long build off part-way. The first
-   line arms a restore that runs by itself in 3 hours, in case the build fails or the session
-   drops before the last lines (if it fires mid-build, the build fails: run the steps again).
+   re-applies the rules every 15 minutes, which would cut a long build off part-way. The
+   `systemd-run` line arms a restore that runs by itself in 3 hours, in case the build fails or
+   the session drops before the last lines (if it fires mid-build, the build fails: start the
+   steps again from the top). Run them one at a time from the admin shell, and stop if any line
+   before `build.sh` fails: without the restore armed, do not lift the firewall.
 
    ```bash
-   sudo systemd-run --on-active=3h --unit=intermission-firewall-restore \
+   cd /srv/intermission/repo
+   sudo systemctl stop intermission-firewall-restore.timer 2>/dev/null || true   # an earlier attempt's
+   sudo systemd-run --on-active=3h --timer-property=RemainAfterElapse=no \
+     --unit=intermission-firewall-restore \
      systemctl start intermission-firewall.service intermission-firewall.timer
    sudo systemctl stop intermission-firewall.timer
    sudo intermission-firewall remove
@@ -184,7 +189,13 @@ production host every release needs a published image set:
    ```
 
    `build.sh`, like `release.sh`, re-runs itself as the deploy user from an admin shell (sudo
-   asks for the password). `release.sh` then finds the images loaded and deploys them.
+   asks for the password). That re-run drops the environment, `BUILD_JOBS` included: to set it,
+   run `sudo -u deploy -H env BUILD_JOBS=2 deploy/build.sh <sha>` instead. `release.sh` then
+   finds the images loaded and deploys them.
+
+   This refusal comes with the commit that added it: the first release onto that commit still
+   runs the deployed commit's older `lib.sh`, whose fallback tries the build and fails part-way.
+   Release only a commit whose image set is published, and it does not come up.
 
 Not every `main` commit is guaranteed an image set: a publish can fail (the `release` run is
 red), and commits older than the publish jobs have none. Those fall back to `build.sh` (on the

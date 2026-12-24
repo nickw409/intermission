@@ -343,6 +343,8 @@ lib_state="$(sed -n 's/^  local state="\${RECS_FW_STATE:-\([^}]*\)}".*$/\1/p' "$
   || bad "state file: firewall.sh '$fw_state', lib.sh '$lib_state'"
 
 echo "== build.sh under the host firewall"
+# The no-firewall case runs the real build.sh, which adds (and removes) a worktree of this
+# repository; after a killed run, `git worktree prune` clears a stale entry.
 mkdir -p "$tmp/bin3"
 cat > "$tmp/bin3/docker" <<'EOF'
 #!/usr/bin/env bash
@@ -369,6 +371,9 @@ run_build RECS_FW_STATE="$tmp/fw-state"
 grep -q '^build ' "$tmp/log" && bad "ran docker build" || ok "no docker build"
 grep -q '^git .*worktree add' "$tmp/log" && bad "a worktree was made" || ok "no worktree made"
 grep -q 'host firewall' <<<"$out" && ok "names the host firewall" || bad "no reason: $out"
+run_build RECS_FW_STATE="$tmp/no-fw-state" STUB_FW_TIMER=1
+[[ $rc -eq 1 ]] && ok "timer active: exit 1" || bad "timer active: exit $rc: $out"
+grep -q '^build \|^git .*worktree add' "$tmp/log" && bad "timer active: went on to build" || ok "timer active: no worktree, no build"
 touch "$tmp/present"
 run_build RECS_FW_STATE="$tmp/fw-state" STUB_PRESENT="$tmp/present"
 [[ $rc -eq 0 ]] && ok "images already there: exit 0 under the firewall" || bad "images there: exit $rc: $out"
