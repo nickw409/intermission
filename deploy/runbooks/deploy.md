@@ -18,8 +18,14 @@ user other than `deploy`; it must exist, be in the `docker` group and not be roo
 
 ```bash
 deploy/release.sh                                 # newest green, published commit on main
-deploy/release.sh <sha>                           # or a specific commit (any git ref works)
+deploy/release.sh <sha>                           # or a specific commit on main (any git ref works)
 ```
+
+Either way the commit must be on `origin/main` (with a SHA, `release.sh` fetches first): the
+release checks the commit out, so its `compose.yaml`, Caddyfile and alert rules configure the
+host, and the docker group they run under is root-equivalent. **A push to `main` therefore
+decides what runs on the host as root** at the next deploy: that is what the promotion rules
+and `main`'s branch protection guard.
 
 With no SHA, `release.sh` runs `git fetch` and walks back from `origin/main` (first parent, at most
 20 commits) to the newest commit whose latest push runs of `ci.yml` and `release.yml` on `main`
@@ -66,7 +72,11 @@ applies when nothing is published.
    alert rules and the monitoring config are read from the working tree, so they are the
    deployed commit's too. The checkout stays detached at the running commit (`git log -1`);
    don't pull or edit it on the host. Untracked files (`deploy/.env`, `deploy/history`) are
-   left alone,
+   left alone; a commit that adds a file already there (untracked or ignored, which git would
+   silently replace) is refused before anything runs, as is one whose rollback target (the
+   running `TAG`) is not exactly one commit on main (`--no-rollback` deploys without one). The
+   run itself, and `fetch-images.sh`'s verification, are the code of the commit the checkout
+   was at when it started; `smoke.sh` and everything compose reads are the new commit's,
 5. writes `TAG=<sha>` to `deploy/.env` (never edit it by hand to deploy; the `.env.example`
    placeholder `0000000` counts as nothing deployed yet),
 6. `docker compose up -d caddy api model`, then checks that all three run the new tag,

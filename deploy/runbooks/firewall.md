@@ -114,8 +114,8 @@ are what it does, for reference and for fixing a step by hand.
    (`RECS_FW_EGRESS_BRIDGE` and `RECS_FW_ALERT_BRIDGE` in the firewall's settings default to
    these names.)
    and deploy a commit that has the firewall change: it reaches `main` with a `dev` → `main`
-   promotion. Pull `main` on the host (the compose file comes from the checkout), then run
-   `deploy/release.sh` as the deploy user, not with `sudo` (`deploy.md`). Compose recreates the
+   promotion. Run `deploy/release.sh` (it checks the commit out, so compose uses its files)
+   as the deploy user, not with `sudo` (`deploy.md`). Compose recreates the
    `egress` network under the new name. Check: `ip -br link show br-intm-egress`.
    A rollback to a commit from before the firewall (whose compose file does not name the bridge)
    puts recs-api back on a `br-<id>` bridge, which has no way out: posters and movie details stop
