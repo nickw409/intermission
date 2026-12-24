@@ -65,7 +65,9 @@ is loaded.
 **The quick way:** after deploying a commit that has the firewall (`deploy/release.sh`), run
 `sudo deploy/host-setup.sh` from the checkout. It does steps 1 to 5 below, and the alert delivery
 setup (`monitoring.md`), in the right order, asks before each change, and is safe to re-run.
-`sudo deploy/host-setup.sh --check` reports what is done and changes nothing. The steps below
+It installs the files of the deployed commit (it fast-forwards a checkout that is behind it, and
+stops on one that is ahead). `sudo deploy/host-setup.sh --check` reports what is done and changes
+nothing. The steps below
 are what it does, for reference and for fixing a step by hand.
 
 1. Install nftables, and check the Docker Compose version (2.24 or later recreates a network whose

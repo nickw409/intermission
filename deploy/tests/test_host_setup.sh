@@ -363,11 +363,12 @@ rm -f "$REPO/deploy/ops.lock"
 
 echo "== a symlink at deploy/.env: refused, its target untouched"
 synced_host
-install -o deploy -g deploy -m 0644 "$REPO/deploy/.env" /tmp/victim-env
+install -o deploy -g deploy -m 0600 "$REPO/deploy/.env" /tmp/victim-env   # a mode the script accepts
 rm -f "$REPO/deploy/.env"; ln -s /tmp/victim-env "$REPO/deploy/.env"
 out="$(answers | setup 2>&1)" && bad "exit 0" || ok "exit non-zero"
-[[ "$(stat -c '%U %a' /tmp/victim-env)" == "deploy 644" ]] && ok "target's mode untouched" || bad "target now $(stat -c '%U %a' /tmp/victim-env)"
+[[ "$(stat -c '%U %a' /tmp/victim-env)" == "deploy 600" ]] && ok "target's mode untouched" || bad "target now $(stat -c '%U %a' /tmp/victim-env)"
 grep -q RECS_EGRESS_BRIDGE /tmp/victim-env && bad "target written" || ok "target not written"
+grep -q "symlink" <<<"$out" && ok "says it is a symlink" || bad "does not say why: $out"
 
 echo "== bridge names: one that is not a name is refused, a quoted one is accepted"
 synced_host
@@ -441,6 +442,15 @@ runuser -u deploy -- sh -c "umask 0; : > $DATA/ops/alerting/healthchecks_url.tmp
 out="$(answers | setup 2>&1)" && ok "exit 0" || bad "exit non-zero: $out"
 got="$(stat -c '%U:%g %a' "$DATA/ops/alerting/healthchecks_url" 2>/dev/null)"
 [[ "$got" == "deploy:10005 640" ]] && ok "healthchecks_url $got" || bad "healthchecks_url ${got:-missing}"
+
+echo "== a planted .tmp symlink is not written through"
+synced_host
+RECS_DATA_DIR=$DATA RECS_OPS_OWNER=deploy "$REPO/deploy/init-data.sh" >/dev/null
+runuser -u deploy -- sh -c ": > /tmp/leak-hc; chmod 0644 /tmp/leak-hc; ln -s /tmp/leak-hc $DATA/ops/alerting/healthchecks_url.tmp"
+out="$(answers | setup 2>&1)" && ok "exit 0" || bad "exit non-zero: $out"
+[[ -s /tmp/leak-hc ]] && bad "secret written through the link" || ok "link target untouched"
+[[ -f "$DATA/ops/alerting/healthchecks_url" && ! -L "$DATA/ops/alerting/healthchecks_url" ]] && ok "healthchecks_url a regular file" || bad "healthchecks_url not a regular file"
+rm -f /tmp/leak-hc
 
 echo "== nothing deployed, no /metrics, or the checkout ahead of the deployed version: stops first"
 for case in "" 0000000 "${NOMETRICS:0:7}" ahead; do
