@@ -18,8 +18,14 @@ user other than `deploy`; it must exist, be in the `docker` group and not be roo
 
 ```bash
 deploy/release.sh                                 # newest green, published commit on main
-deploy/release.sh <sha>                           # or a specific commit (any git ref works)
+deploy/release.sh <sha>                           # or a specific commit on main (any git ref works)
 ```
+
+Either way the commit must be on `origin/main` (with a SHA, `release.sh` fetches first): the
+release checks the commit out, so its `compose.yaml`, Caddyfile and alert rules configure the
+host, and the docker group they run under is root-equivalent. **A push to `main` therefore
+decides what runs on the host as root** at the next deploy: that is what the promotion rules
+and `main`'s branch protection guard.
 
 With no SHA, `release.sh` runs `git fetch` and walks back from `origin/main` (first parent, at most
 20 commits) to the newest commit whose latest push runs of `ci.yml` and `release.yml` on `main`
@@ -51,26 +57,37 @@ applies when nothing is published.
 
 `release.sh`:
 
-1. makes sure `intermission-{api,model,train,web,backup}:<sha>` are loaded. If they are not, it
+1. refuses a checkout with local changes to tracked files, or one owned by another user than
+   the one it runs as (the deploy user): it moves the checkout (step 4),
+2. makes sure `intermission-{api,model,train,web,backup}:<sha>` are loaded. If they are not, it
    pulls and verifies the set CI published (`deploy/fetch-images.sh <sha>`, see "Images from the
    registry" below). Only if nothing is published for the commit does it build them from a clean
    `git worktree` of the commit (`deploy/build.sh <sha>`; ~10 min cold on the desktop, C++
    dominates; much longer on the Pi). Published images that **fail verification stop the
    release**. It logs which path it took,
-2. runs the new image's `recs-model --check` against the artifact `CURRENT` points at (see
+3. runs the new image's `recs-model --check` against the artifact `CURRENT` points at (see
    "Retrain detection" below) and **stops, changing nothing,** if it would not load or the check
    cannot run,
-3. writes `TAG=<sha>` to `deploy/.env` (never edit it by hand to deploy; the `.env.example`
+4. checks the commit out (`git checkout --detach <sha>`): `compose.yaml`, the Caddyfile, the
+   alert rules and the monitoring config are read from the working tree, so they are the
+   deployed commit's too. The checkout stays detached at the running commit (`git log -1`);
+   don't pull or edit it on the host. Untracked files (`deploy/.env`, `deploy/history`) are
+   left alone; a commit that adds a file already there (untracked or ignored, which git would
+   silently replace) is refused before anything runs, as is one whose rollback target (the
+   running `TAG`) is not exactly one commit on main (`--no-rollback` deploys without one). The
+   run itself, and `fetch-images.sh`'s verification, are the code of the commit the checkout
+   was at when it started; `smoke.sh` and everything compose reads are the new commit's,
+5. writes `TAG=<sha>` to `deploy/.env` (never edit it by hand to deploy; the `.env.example`
    placeholder `0000000` counts as nothing deployed yet),
-4. `docker compose up -d caddy api model`, then checks that all three run the new tag,
-5. waits up to 120 s for `/healthz` through Caddy,
-6. runs `deploy/smoke.sh` (healthz, SPA headers, login as the smoke account, `/api/me`,
+6. `docker compose up -d caddy api model`, then checks that all three run the new tag,
+7. waits up to 120 s for `/healthz` through Caddy,
+8. runs `deploy/smoke.sh` (healthz, SPA headers, login as the smoke account, `/api/me`,
    `/api/recommend`, logout),
-7. records the SHA in `deploy/history` (last 5),
-8. notes whether the serving artifact was trained by older training code (see below).
+9. records the SHA in `deploy/history` (last 5),
+10. notes whether the serving artifact was trained by older training code (see below).
 
 If a step after the check fails it prints the last 50 log lines and **rolls back automatically** to the
-previous `TAG` (pass `--no-rollback` to keep the failed version up for debugging). Exit code is
+previous `TAG`, with its files (pass `--no-rollback` to keep the failed version up for debugging). Exit code is
 non-zero either way. Re-running the same SHA is safe: it just re-checks it.
 
 Database migrations run automatically when recs-api starts and must work with both the old
