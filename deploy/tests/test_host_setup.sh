@@ -124,7 +124,7 @@ envval() { sed -n "s/^$1=//p" /srv/repo/deploy/.env | tail -n 1 | tr -d "\"'"; }
 name() { [[ -z "${STUB_OLD_COMPOSE:-}" || -e "$STUB/netrm-$1" ]] && [[ -n "$2" ]] && touch "$STUB/link-$2"; }
 case "$1 ${2:-}" in
   "network inspect") exit 0 ;;
-  "network rm") touch "$STUB/netrm-${3#intermission_}"; exit 0 ;;
+  "network rm") [[ -z "${STUB_NETRM_FAIL:-}" ]] || exit 1; touch "$STUB/netrm-${3#intermission_}"; exit 0 ;;
   inspect*)
     case "${!#}" in
       cid-api) echo "intermission_backend intermission_egress intermission_frontend " ;;
@@ -162,7 +162,8 @@ fwstub='#!/usr/bin/env bash
 TABLE=intermission_fw
 echo "fw $1 extra=${RECS_FW_EXTRA_BLOCK:-} dns=${RECS_FW_DNS:-} dropin=$([[ -f /etc/systemd/system/docker.service.d/intermission-firewall.conf ]] && echo yes || echo no)" >> "$STUB/log"
 case "$1" in
-  print) [[ -n "${STUB_TS_DNS:-}" && -z "${RECS_FW_DNS:-}" ]] &&
+  print) [[ -z "${STUB_FW_REFUSE:-}" ]] || { echo "firewall: RECS_FW_EXTRA_BLOCK is not an address" >&2; exit 1; }
+         [[ -n "${STUB_TS_DNS:-}" && -z "${RECS_FW_DNS:-}" ]] &&
            echo "firewall: WARNING: the only resolvers found are Tailscale'"'"'s (100.100.100.100). set RECS_FW_DNS" >&2
          printf "table inet intermission_fw {\n\tset lan4 {\n\t\telements = { 192.168.1.0/24 }\n\t}\n}\n" ;;
   apply) [[ -z "${STUB_FW_FAIL:-}" ]] || exit 1; [[ -n "${STUB_FW_NOLOAD:-}" ]] || touch "$STUB/fw_loaded" ;;
@@ -187,7 +188,9 @@ printf 'deploy/.env\ndeploy/history\ndeploy/ops.lock\n' > /srv/seed/.gitignore
 g -C /srv/seed add -A && g -C /srv/seed commit -qm c1
 OLD="$(git -C /srv/seed rev-parse HEAD)"
 echo "groups: [{name: x, rules: []}]" > /srv/seed/deploy/alerts/rules.yml
-# c2 also changes host-setup.sh, so the re-exec after the fast-forward is observable.
+# c2 also changes host-setup.sh, so the re-exec after the fast-forward is observable, and
+# firewall.sh, so installing HEAD's instead of the deployed commit's is too.
+echo "# c2" >> /srv/seed/deploy/firewall.sh
 sed -i '/^source .*lib.sh"$/a echo REEXEC-MARKER >\&2' /srv/seed/deploy/host-setup.sh
 grep -q REEXEC-MARKER /srv/seed/deploy/host-setup.sh || { echo "fixture: marker not added" >&2; exit 1; }
 g -C /srv/seed commit -qam c2
@@ -202,7 +205,8 @@ NOFW="$(git -C /srv/seed rev-parse HEAD)"
 # root owns origin and the seed; the admin who owns the checkout only reads origin.
 git config --system --add safe.directory /srv/origin.git
 
-setup() { "$REPO/deploy/host-setup.sh" "$@"; }
+# setup ARGS: as root, with the data directory on the command line (DATA_ARG overrides it).
+setup() { RECS_DATA_DIR="${DATA_ARG-$DATA}" "$REPO/deploy/host-setup.sh" "$@"; }
 rgit() { runuser -u admin -- git -C "$REPO" "$@"; }   # git in the checkout, as its owner
 # fresh_host [TAG]: a host that runs TAG (default NEW) and has none of the firewall or alerting
 # set up. The checkout is at OLD, one commit behind.
@@ -558,6 +562,67 @@ for how in local-commit diverged detached; do
   out="$( { printf 'y\n'; answers; } | setup 2>&1)" && bad "$how: exit 0" || ok "$how: exit non-zero"
   [[ "$before" == "$(snap)" ]] && ok "$how: nothing changed" || bad "$how: changed"
 done
+
+echo "== the data directory: root's own, the one deploy/.env mounts, and only root can write its path"
+for how in missing relative other group-writable parent-writable; do
+  synced_host
+  arg="$DATA"
+  case "$how" in
+    missing) arg="" ;;
+    relative) arg="data" ;;
+    other) arg=/srv/other; install -d -m 0755 /srv/other ;;
+    group-writable) chmod 0775 "$DATA" ;;
+    parent-writable) rm -rf "$DATA"; install -d -o deploy -m 0755 /srv/dd; install -d -m 0755 /srv/dd/data
+                     arg=/srv/dd/data; sed -i "s|^RECS_DATA_DIR=.*|RECS_DATA_DIR=$arg|" "$REPO/deploy/.env" ;;
+  esac
+  before="$(snap)"
+  out="$(answers | DATA_ARG="$arg" setup 2>&1)" && bad "$how: exit 0" || ok "$how: exit non-zero"
+  [[ "$before" == "$(snap)" ]] && ok "$how: nothing changed" || bad "$how: changed: $(diff <(echo "$before") <(snap))"
+  grep -q 'RECS_DATA_DIR\|writable by root only' <<<"$out" && ok "$how: says why" || bad "$how: no reason: $out"
+  [[ ! -e "$DATA/ops" && ! -e /srv/dd/data/ops ]] && ok "$how: init-data not run" || bad "$how: init-data ran"
+  rm -rf /srv/other /srv/dd
+done
+
+echo "== removing a network fails: the service is started again, the run stops"
+synced_host
+out="$(answers | STUB_OLD_COMPOSE=1 STUB_NETRM_FAIL=1 setup 2>&1)" && bad "exit 0" || ok "exit non-zero"
+[[ -e "$S/api_running" ]] && ok "recs-api started again" || bad "recs-api left removed"
+last_rm="$(grep -n 'rm -sf api$' "$S/log" | tail -n 1 | cut -d: -f1)"
+last_up="$(grep -n 'compose.* up -d caddy api model$' "$S/log" | tail -n 1 | cut -d: -f1)"
+[[ -n "$last_rm" && -n "$last_up" && "$last_up" -gt "$last_rm" ]] && ok "up after the rm" || bad "no up after rm: $(grep docker "$S/log")"
+grep -q 'intermission_egress' <<<"$out" && ok "names the network" || bad "no network named: $out"
+
+echo "== --check with settings the firewall refuses: reported, and the other checks still run"
+synced_host
+answers | setup >/dev/null 2>&1 || bad "setup of a finished host failed"
+out="$(STUB_FW_REFUSE=1 setup --check </dev/null 2>&1)" && bad "exit 0" || ok "exit non-zero"
+grep -q 'refuses the settings' <<<"$out" && ok "says the settings are refused" || bad "no refusal: $out"
+grep -q '== 7. checks' <<<"$out" && ok "went on to step 7" || bad "stopped early: $out"
+
+echo "== files come from the deployed commit, not from a HEAD that differs from it"
+synced_host
+answers | setup >/dev/null 2>&1 || bad "setup of a finished host failed"
+rgit reset -q --hard "$OLD"   # the checkout moves back, as it could while host-setup waits
+out="$(setup --check </dev/null 2>&1)" || true
+grep -q 'differs from deploy/firewall.sh' <<<"$out" && bad "compared against HEAD: $out" || ok "compared against the deployed commit"
+
+echo "== a lock someone else holds: its holder text is shown, read through the open lock"
+synced_host
+echo "release by tester" > "$REPO/deploy/ops.lock"
+rm -f "$S/link-br-intm-egress"
+( flock 8; sleep 30 ) 8<"$REPO/deploy/ops.lock" & holder=$!
+sleep 0.5
+out="$(printf 'y\n' | RECS_SETUP_LOCK_WAIT=1 setup 2>&1)" && bad "exit 0" || ok "exit non-zero"
+grep -q 'release by tester' <<<"$out" && ok "shows the holder" || bad "no holder shown: $out"
+kill "$holder" 2>/dev/null; wait "$holder" 2>/dev/null || true
+
+echo "== git hooks in the checkout do not run during the fast-forward"
+fresh_host
+runuser -u admin -- sh -c "printf '#!/bin/sh\ntouch /tmp/hook-ran\n' > $REPO/.git/hooks/post-merge; chmod 755 $REPO/.git/hooks/post-merge"
+rm -f /tmp/hook-ran
+out="$( { printf 'y\n'; answers; } | setup 2>&1)" && ok "exit 0" || bad "exit non-zero: $out"
+[[ "$(rgit rev-parse HEAD)" == "$NEW" ]] && ok "fast-forwarded" || bad "not fast-forwarded"
+[[ ! -e /tmp/hook-ran ]] && ok "post-merge hook not run" || bad "post-merge hook ran"
 
 [[ $fails -eq 0 ]] || { echo "$fails check(s) failed" >&2; exit 1; }
 echo "PASS: host-setup.sh"

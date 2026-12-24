@@ -63,10 +63,11 @@ is loaded.
 ## Install (once, on the host)
 
 **The quick way:** after deploying a commit that has the firewall (`deploy/release.sh`), run
-`sudo deploy/host-setup.sh` from the checkout. It does steps 1 to 5 below, and the alert delivery
+`sudo RECS_DATA_DIR=/srv/intermission/data deploy/host-setup.sh` from the checkout (the data
+directory deploy/.env uses; root takes it only from the command line). It does steps 1 to 5 below, and the alert delivery
 setup (`monitoring.md`), in the right order, asks before each change, and is safe to re-run.
 It installs the files of the deployed commit (it fast-forwards a checkout that is behind it, and
-stops on one that is ahead). `sudo deploy/host-setup.sh --check` reports what is done and changes
+stops on one that is ahead). the same command with `--check` reports what is done and changes
 nothing. The steps below
 are what it does, for reference and for fixing a step by hand.
 
