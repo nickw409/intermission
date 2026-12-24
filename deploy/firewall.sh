@@ -41,6 +41,7 @@
 #                            RECS_EGRESS_BRIDGE in deploy/.env)
 #   RECS_FW_ALERT_BRIDGE     Alertmanager's bridge (default br-intm-alerts; must match
 #                            RECS_ALERT_BRIDGE in deploy/.env)
+#   (cosign's bridge, br-intm-verify, is fixed: deploy/fetch-images.sh creates its network)
 #   RECS_FW_EXTRA_BLOCK      extra addresses or CIDRs to treat as LAN, space-separated: the
 #                            house's public IPv4 (hairpin NAT to the router), a delegated IPv6
 #                            prefix such as a /56
@@ -57,6 +58,9 @@ STATE="${RECS_FW_STATE:-/run/intermission-firewall.nft}"
 EGRESS_BRIDGE="${RECS_FW_EGRESS_BRIDGE:-br-intm-egress}"
 # Unset means the default; set but empty is refused (render), not read as "no alerts bridge".
 ALERT_BRIDGE="${RECS_FW_ALERT_BRIDGE-br-intm-alerts}"
+# cosign's bridge while deploy/fetch-images.sh verifies pulled images (same name there). Fixed:
+# that script creates the network itself and reads no settings.
+VERIFY_BRIDGE=br-intm-verify
 TS_PORT="${RECS_FW_TAILSCALE_PORT:-41641}"
 # Where the host's real resolvers can be listed. With Tailscale MagicDNS, /etc/resolv.conf holds
 # only 100.100.100.100 and tailscaled forwards other names to the resolvers it saved in the
@@ -199,7 +203,7 @@ chains() {
 		ct state established,related return
 		ip daddr @lan4 jump container_to_lan
 		ip6 daddr @lan6 jump container_to_lan
-		iifname != { "$EGRESS_BRIDGE", "$ALERT_BRIDGE" } jump container_egress
+		iifname != { "$EGRESS_BRIDGE", "$ALERT_BRIDGE", "$VERIFY_BRIDGE" } jump container_egress
 		tcp dport 443 return
 		meta l4proto { tcp, udp } th dport 53 return
 		jump container_egress
@@ -268,6 +272,10 @@ render() {
 	if ! [[ $ALERT_BRIDGE =~ ^[A-Za-z0-9_.-]{1,15}$ ]]; then
 		die "RECS_FW_ALERT_BRIDGE is not an interface name: '$ALERT_BRIDGE'"
 	fi
+	local b
+	for b in EGRESS_BRIDGE ALERT_BRIDGE; do
+		[[ ${!b} != "$VERIFY_BRIDGE" ]] || die "RECS_FW_$b is '$VERIFY_BRIDGE', cosign's bridge: give it its own"
+	done
 	if [[ $ALERT_BRIDGE == "$EGRESS_BRIDGE" ]]; then
 		die "RECS_FW_ALERT_BRIDGE and RECS_FW_EGRESS_BRIDGE are both '$ALERT_BRIDGE': they must differ"
 	fi
@@ -367,7 +375,7 @@ cmd_apply() {
 	install -m 0600 "$tmp" "$STATE"
 	live >"$STATE.live"
 	chmod 0600 "$STATE.live"
-	echo "firewall: applied table inet $TABLE (egress bridges $EGRESS_BRIDGE, $ALERT_BRIDGE)"
+	echo "firewall: applied table inet $TABLE (egress bridges $EGRESS_BRIDGE, $ALERT_BRIDGE, $VERIFY_BRIDGE)"
 	echo "  resolvers: $(resolvers | paste -sd ' ')"
 }
 
