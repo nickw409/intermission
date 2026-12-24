@@ -137,6 +137,109 @@ short_sha() {
   printf '%s\n' "${sha:0:7}"
 }
 
+# The checkout's files are part of a release: compose.yaml, the Caddyfile, the alert rules and the
+# monitoring config are read from the working tree, so release.sh puts the deployed commit's
+# files in place with every deploy and rollback (detached HEAD at that commit). So a commit on
+# main configures the host as well as choosing its images: release.sh checks out commits on
+# origin/main only. Only the deploy drill turns this off (RECS_RELEASE_CHECKOUT=off): it runs
+# from a developer's checkout.
+checkout_managed() { [[ "${RECS_RELEASE_CHECKOUT:-on}" != off ]]; }
+
+# git_repo ARGS...: git in the checkout, without hooks (a commit that adds one must not get it
+# run by the checkout that brings it in) and without replace refs (a full id means that commit).
+git_repo() { GIT_NO_REPLACE_OBJECTS=1 git -c core.hooksPath=/dev/null -C "$REPO_DIR" "$@"; }
+
+# checkout_conflicts GIT DIR FROM TO: print what of work tree DIR checking out commit TO over
+# commit FROM would replace or delete although FROM does not track it, or that git status does
+# not show. git refuses to overwrite an untracked file, but silently replaces or deletes an
+# ignored one, and deploy/.env, deploy/history and the data are ignored. GIT is the git command
+# to use (a function such as git_repo); FROM is HEAD. It covers:
+#   - a file TO adds where one is already there (TO may add it under a path FROM tracks as a
+#     file or symlink: git replaces that path, so nothing there is untracked);
+#   - a file TO adds under a path that is an untracked file or symlink (git deletes it to make
+#     the directory, or would follow the link);
+#   - a tracked directory TO turns into a file while it holds untracked files;
+#   - local edits hidden from git status (skip-worktree, assume-unchanged), which a checkout loses.
+# A git command that fails is reported too, never read as "nothing in the way".
+checkout_conflicts() {
+  local gitf="$1" dir="$2" from="$3" to="$4" p q t list flags out replaced
+  list="$(mktemp)" flags="$(mktemp)"
+  if ! "$gitf" diff -z --name-only --no-renames --diff-filter=A "$from" "$to" > "$list" \
+     || ! "$gitf" ls-files -v -z > "$flags"; then
+    rm -f "$list" "$flags"; printf '%s\n' "(git failed: cannot tell what is in the way)"; return 0
+  fi
+  while IFS= read -r -d '' p; do
+    [[ "$p" == S\ * || "$p" == [a-z]\ * ]] && printf '%s\n' "${p#? } (local change hidden from git status)"
+  done < "$flags"
+  while IFS= read -r -d '' p; do
+    if [[ "$("$gitf" cat-file -t "$from:$p" 2>/dev/null)" == tree ]]; then
+      out="$("$gitf" ls-files --others -- ":(literal)$p")" || out="(git ls-files failed)"
+      [[ -z "$out" ]] || printf '%s\n' "$p/"
+      continue
+    fi
+    # Parents, from the nearest up to the first one FROM tracks.
+    q="$p" replaced=0
+    while [[ "$q" == */* ]]; do
+      q="${q%/*}"
+      t="$("$gitf" cat-file -t "$from:$q" 2>/dev/null || true)"
+      [[ "$t" == tree ]] && break
+      if [[ -n "$t" ]]; then replaced=1; break; fi   # a tracked file or symlink: git replaces it
+      if [[ -L "$dir/$q" || ( -e "$dir/$q" && ! -d "$dir/$q" ) ]]; then printf '%s\n' "$q"; replaced=1; break; fi
+    done
+    (( replaced )) && continue
+    if [[ -e "$dir/$p" || -L "$dir/$p" ]]; then printf '%s\n' "$p"; fi
+  done < "$list"
+  rm -f "$list" "$flags"
+}
+
+# require_clean_checkout: release.sh may move the checkout: this user owns it (git refuses
+# another user's repository) and no tracked file has local changes, staged or not (a checkout
+# would lose them, or refuse halfway through a deploy).
+require_clean_checkout() {
+  checkout_managed || { log "WARNING: RECS_RELEASE_CHECKOUT=off: the checkout is not moved, compose uses its files as they are"; return 0; }
+  local owner me dirty
+  owner="$(stat -c %U "$REPO_DIR")" me="$(id -un)"
+  [[ "$owner" == "$me" ]] \
+    || die "the checkout $REPO_DIR belongs to $owner, but release.sh runs as $me and moves it to the commit it deploys: sudo chown -R $me: $REPO_DIR"
+  dirty="$(git_repo status --porcelain --untracked-files=no)" || die "git status failed in $REPO_DIR"
+  [[ -z "$dirty" ]] \
+    || die "the checkout has local changes to tracked files, and release.sh replaces them with the deployed commit's; commit or discard them (git status), nothing deployed:
+$dirty"
+}
+
+# require_checkout_ok SHA [HINT]: release.sh may check out commit SHA (a full id): it is on
+# origin/main, and nothing untracked is in its way (checkout_conflicts). HINT ends the message.
+require_checkout_ok() {
+  checkout_managed || return 0
+  local sha="$1" hint="${2:-nothing deployed}" in_way
+  git_repo merge-base --is-ancestor "$sha" refs/remotes/origin/main 2>/dev/null \
+    || die "${sha:0:7} is not on origin/main (git fetch?): release.sh checks out its compose and config files, so it deploys commits on main only; $hint"
+  in_way="$(checkout_conflicts git_repo "$REPO_DIR" HEAD "$sha" | paste -sd' ')"
+  [[ -z "$in_way" ]] \
+    || die "checking out ${sha:0:7} would replace or delete files the checkout does not track (untracked or ignored): $in_way; move them away first; $hint"
+}
+
+# checkout_commit SHA [--force]: put commit SHA's files (a full id) in the working tree, detached,
+# with a 022 umask: lib.sh's 077 would leave the config the containers mount unreadable to them.
+# Nothing to do when HEAD is already there, except with --force (a rollback: whatever a failed
+# checkout or deploy left in the tree is put back to SHA's). Returns non-zero on failure (it runs
+# inside deploy's `if`).
+checkout_commit() {
+  checkout_managed || return 0
+  local sha="$1" force_opt=() head
+  [[ "${2:-}" == --force ]] && force_opt=(--force)
+  local in_way
+  head="$(git_repo rev-parse HEAD)" || return 1
+  [[ "$head" != "$sha" || ${#force_opt[@]} -gt 0 ]] || return 0
+  # Again here, against the tree as it is now (a rollback leaves another commit's tree): --force
+  # overwrites untracked files too.
+  in_way="$(checkout_conflicts git_repo "$REPO_DIR" HEAD "$sha" | paste -sd' ')"
+  [[ -z "$in_way" ]] || { log "not checking out ${sha:0:7}: it would replace or delete untracked files: $in_way"; return 1; }
+  (umask 022; git_repo -c advice.detachedHead=false checkout --quiet "${force_opt[@]}" --detach "$sha") \
+    || { log "git checkout ${sha:0:7} failed (HEAD still at ${head:0:7})"; return 1; }
+  log "checkout: ${head:0:7} -> ${sha:0:7} (the compose and config files of the deployed commit)"
+}
+
 images_present() {
   local tag="$1" name
   for name in "${IMAGES[@]}"; do
@@ -201,8 +304,8 @@ if problems:
 # API cannot be asked: it never falls back to an older commit because of an API failure.
 latest_green_main() {
   local sha rc shas
-  git -C "$REPO_DIR" fetch --quiet origin || die "git fetch failed"
-  shas="$(git -C "$REPO_DIR" rev-list --first-parent --max-count=20 origin/main)" \
+  git_repo fetch --quiet origin || die "git fetch failed"
+  shas="$(git_repo rev-list --first-parent --max-count=20 refs/remotes/origin/main)" \
     || die "cannot list commits on origin/main"
   for sha in $shas; do
     rc=0

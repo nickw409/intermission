@@ -4,7 +4,7 @@
 # their calls; deploy/firewall.sh in the fixture checkout is a stub too, so nothing touches a real
 # firewall or Docker. The fixture is a real git clone of a local "origin", owned by an admin user;
 # the deployed version (TAG) is origin/main's newest commit, and the checkout starts one behind.
-#   - a fresh host, in one run with answers on stdin: the checkout is fast-forwarded to TAG (and
+#   - a fresh host, in one run with answers on stdin: the checkout is moved to TAG (and
 #     the updated script re-run), with the changed file left 0644 and readable by the deploy user;
 #     deploy/.env gets the two bridge names (keeping its owner and mode), recs-api's network is
 #     recreated before the firewall starts, data/ops/alerting is created, the ntfy topic offered
@@ -191,6 +191,8 @@ echo "groups: [{name: x, rules: []}]" > /srv/seed/deploy/alerts/rules.yml
 # c2 also changes host-setup.sh, so the re-exec after the fast-forward is observable, and
 # firewall.sh, so installing HEAD's instead of the deployed commit's is too.
 echo "# c2" >> /srv/seed/deploy/firewall.sh
+echo "from c2" > /srv/seed/deploy/history   # c2 tracks an ignored file (see "in the way")
+g -C /srv/seed add -f deploy/history
 sed -i '/^source .*lib.sh"$/a echo REEXEC-MARKER >\&2' /srv/seed/deploy/host-setup.sh
 grep -q REEXEC-MARKER /srv/seed/deploy/host-setup.sh || { echo "fixture: marker not added" >&2; exit 1; }
 g -C /srv/seed commit -qam c2
@@ -551,12 +553,24 @@ echo "# hidden local change" >> "$REPO/deploy/firewall.sh"
 out="$(answers | setup 2>&1)" && ok "exit 0" || bad "exit non-zero: $out"
 cmp -s /usr/local/sbin/intermission-firewall <(rgit show HEAD:deploy/firewall.sh) && ok "installed the commit's" || bad "installed the working tree's"
 
-echo "== a checkout off the deployed line: ahead with a local commit, diverged, detached"
-for how in local-commit diverged detached; do
+echo "== a file the deployed version adds is already there, ignored: stops, nothing moved"
+fresh_host
+runuser -u admin -- sh -c "echo keep > $REPO/deploy/history"
+out="$( { printf 'y\n'; answers; } | setup 2>&1)" && bad "exit 0" || ok "exit non-zero"
+[[ "$(rgit rev-parse HEAD)" == "$OLD" ]] && ok "checkout not moved" || bad "checkout at $(rgit rev-parse HEAD)"
+[[ "$(cat "$REPO/deploy/history")" == keep ]] && ok "file kept" || bad "file replaced"
+grep -q 'deploy/history' <<<"$out" && ok "names it" || bad "out: $out"
+
+echo "== a detached checkout behind the deployed version: checked out at it"
+fresh_host; rgit checkout -q --detach
+out="$( { printf 'y\n'; answers; } | setup 2>&1)" && ok "exit 0" || bad "exit non-zero: $out"
+[[ "$(rgit rev-parse HEAD)" == "$NEW" ]] && ok "checkout at the deployed version" || bad "checkout at $(rgit rev-parse HEAD)"
+
+echo "== a checkout off the deployed line: ahead with a local commit, diverged"
+for how in local-commit diverged; do
   case "$how" in
     local-commit) synced_host; rgit -c user.name=a -c user.email=a@a commit -q --allow-empty -m local ;;
     diverged) fresh_host; rgit -c user.name=a -c user.email=a@a commit -q --allow-empty -m local ;;
-    detached) fresh_host; rgit checkout -q --detach ;;
   esac
   before="$(snap)"
   out="$( { printf 'y\n'; answers; } | setup 2>&1)" && bad "$how: exit 0" || ok "$how: exit non-zero"
@@ -618,11 +632,13 @@ kill "$holder" 2>/dev/null; wait "$holder" 2>/dev/null || true
 
 echo "== git hooks in the checkout do not run during the fast-forward"
 fresh_host
-runuser -u admin -- sh -c "printf '#!/bin/sh\ntouch /tmp/hook-ran\n' > $REPO/.git/hooks/post-merge; chmod 755 $REPO/.git/hooks/post-merge"
+for h in post-merge post-checkout; do
+  runuser -u admin -- sh -c "printf '#!/bin/sh\ntouch /tmp/hook-ran\n' > $REPO/.git/hooks/$h; chmod 755 $REPO/.git/hooks/$h"
+done
 rm -f /tmp/hook-ran
 out="$( { printf 'y\n'; answers; } | setup 2>&1)" && ok "exit 0" || bad "exit non-zero: $out"
 [[ "$(rgit rev-parse HEAD)" == "$NEW" ]] && ok "fast-forwarded" || bad "not fast-forwarded"
-[[ ! -e /tmp/hook-ran ]] && ok "post-merge hook not run" || bad "post-merge hook ran"
+[[ ! -e /tmp/hook-ran ]] && ok "no hook run" || bad "a hook ran"
 
 [[ $fails -eq 0 ]] || { echo "$fails check(s) failed" >&2; exit 1; }
 echo "PASS: host-setup.sh"

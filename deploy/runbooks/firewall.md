@@ -66,8 +66,8 @@ is loaded.
 `sudo RECS_DATA_DIR=/srv/intermission/data deploy/host-setup.sh` from the checkout (the data
 directory deploy/.env uses; root takes it only from the command line). It does steps 1 to 5 below, and the alert delivery
 setup (`monitoring.md`), in the right order, asks before each change, and is safe to re-run.
-It installs the files of the deployed commit (it fast-forwards a checkout that is behind it, and
-stops on one that is ahead). the same command with `--check` reports what is done and changes
+It installs the files of the deployed commit (it checks out the deployed commit in a checkout that is behind it, and
+stops on one that is ahead). The same command with `--check` reports what is done and changes
 nothing. The steps below
 are what it does, for reference and for fixing a step by hand.
 
@@ -114,8 +114,8 @@ are what it does, for reference and for fixing a step by hand.
    (`RECS_FW_EGRESS_BRIDGE` and `RECS_FW_ALERT_BRIDGE` in the firewall's settings default to
    these names.)
    and deploy a commit that has the firewall change: it reaches `main` with a `dev` → `main`
-   promotion. Pull `main` on the host (the compose file comes from the checkout), then run
-   `deploy/release.sh` as the deploy user, not with `sudo` (`deploy.md`). Compose recreates the
+   promotion. Run `deploy/release.sh` (it checks the commit out, so compose uses its files)
+   as the deploy user, not with `sudo` (`deploy.md`). Compose recreates the
    `egress` network under the new name. Check: `ip -br link show br-intm-egress`.
    A rollback to a commit from before the firewall (whose compose file does not name the bridge)
    puts recs-api back on a `br-<id>` bridge, which has no way out: posters and movie details stop
