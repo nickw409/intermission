@@ -6,7 +6,8 @@
 #   - B over A: the checkout is at B (detached) before `compose up`, and compose saw B's file
 #   - files the checkout writes are 0644 (lib.sh's umask 077 would hide them from the containers)
 #   - a failed smoke test rolls back to A's images and A's files; --no-rollback leaves B's
-#   - release.sh changing between A and B does not break the run that moves the checkout
+#   - release.sh changing between A and B (both past bash's 8 KiB buffer) does not break the run
+#     that moves the checkout
 #   - a checkout with local changes to tracked files, or owned by another user, is refused
 #     before anything changes (no compose, TAG and HEAD unchanged)
 #   - re-deploying the running commit leaves HEAD alone; RECS_RELEASE_CHECKOUT=off never moves it
@@ -29,7 +30,14 @@ g() { git -c user.name=t -c user.email=t@t -c init.defaultBranch=main "$@"; }
 g init -q --bare "$tmp/origin.git"
 g init -q "$tmp/seed"
 mkdir -p "$tmp/seed/deploy"
-cp "$here/lib.sh" "$here/release.sh" "$tmp/seed/deploy/"
+cp "$here/lib.sh" "$tmp/seed/deploy/"
+# padded N: release.sh with N comment lines (64 bytes each) after its first line. bash buffers a
+# script of up to 8 KiB whole, so the copies are padded past that, A by 10 KiB and B by 14. git
+# replaces a changed file with a new one, so the running bash keeps reading A's; if a checkout
+# ever wrote in place, the run would read B's text at A's offsets and these cases would break.
+padded() { head -n 1 "$here/release.sh"; for _ in $(seq "$1"); do printf '# %s\n' "$(printf 'x%.0s' $(seq 61))"; done
+           tail -n +2 "$here/release.sh"; }
+padded 160 > "$tmp/seed/deploy/release.sh"
 # The smoke test: fails while TAG is STUB_SMOKE_FAIL (read from the env file, as compose would).
 cat > "$tmp/seed/deploy/smoke.sh" <<'EOF'
 #!/usr/bin/env bash
@@ -43,11 +51,9 @@ chmod 755 "$tmp/seed/deploy/"*.sh
 g -C "$tmp/seed" add -A && g -C "$tmp/seed" commit -qm A
 A="$(git -C "$tmp/seed" rev-parse HEAD)"
 echo "# compose B" > "$tmp/seed/deploy/compose.yaml"
-# B's release.sh starts with 4 KiB more text: a run that kept reading its own file after the
-# checkout replaced it would read from the wrong place.
-{ head -n 1 "$here/release.sh"; for _ in $(seq 64); do printf '# %s\n' "$(printf 'x%.0s' $(seq 60))"; done
-  tail -n +2 "$here/release.sh"; } > "$tmp/seed/deploy/release.sh"
-g -C "$tmp/seed" commit -qam B
+padded 224 > "$tmp/seed/deploy/release.sh"
+echo "# new in B" > "$tmp/seed/deploy/new-in-b.yml"   # a file B adds (see "checkout fails")
+g -C "$tmp/seed" add -A && g -C "$tmp/seed" commit -qm B
 B="$(git -C "$tmp/seed" rev-parse HEAD)"
 g -C "$tmp/seed" push -q "$tmp/origin.git" HEAD:main
 a="${A:0:7}" b="${B:0:7}"
@@ -166,6 +172,16 @@ rel "$B" -- RECS_RELEASE_CHECKOUT=off
 [[ $rc -eq 0 ]] && ok "exit 0" || bad "exit $rc: $out"
 [[ "$(head_)" == "$A" ]] && ok "checkout still at A" || bad "checkout at $(head_)"
 grep -q 'local edit' "$tmp/repo/deploy/compose.yaml" && ok "edit kept" || bad "edit lost"
+
+echo "== the checkout fails (an untracked file B would overwrite): B is not started"
+host
+echo "# local, untracked" > "$tmp/repo/deploy/new-in-b.yml"
+rel "$B"
+[[ $rc -ne 0 ]] && ok "exit non-zero" || bad "exit 0"
+grep -q "^up $b " "$tmp/log" && bad "B started with A's files: $(cat "$tmp/log")" || ok "B never started"
+[[ "$(head_)" == "$A" && "$(tag_)" == "$a" ]] && ok "still A" || bad "head=$(head_) TAG=$(tag_)"
+grep -q 'git checkout .* failed' <<<"$out" && ok "says why" || bad "out: $out"
+[[ "$(cat "$tmp/repo/deploy/new-in-b.yml")" == "# local, untracked" ]] && ok "untracked file kept" || bad "untracked file overwritten"
 
 echo "== untracked files survive"
 host

@@ -20,9 +20,9 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 # From an account outside the docker group, re-run this same command as the deploy user.
 run_as_deploy_user "$DEPLOY_DIR/release.sh" "$@"
 
-# Everything below is one function, read whole before it runs: the deploy checks out another
-# commit, which can replace this file while it runs.
-main() {
+# The deploy checks out another commit, which can replace this file while it runs. That is safe:
+# git writes a changed file as a new file in its place, and bash keeps reading the one it opened
+# (deploy/tests/test_release_checkout.sh checks it).
 HISTORY="$HISTORY_FILE"
 rollback=1
 case "${1:-}" in
@@ -143,8 +143,3 @@ else
   log "no automatic rollback (previous: ${previous:-none}); see deploy/runbooks/rollback.md"
 fi
 exit 1
-}
-# On one line, so bash has read it before main runs; exit in case main ever returns, so bash
-# never reads on from a file the checkout may have replaced.
-# shellcheck disable=SC2317
-{ main "$@"; exit; }
