@@ -139,37 +139,60 @@ short_sha() {
 
 # The checkout's files are part of a release: compose.yaml, the Caddyfile, the alert rules and the
 # monitoring config are read from the working tree, so release.sh puts the deployed commit's
-# files in place with every deploy and rollback (detached HEAD at that commit). Only the deploy
-# drill turns this off (RECS_RELEASE_CHECKOUT=off): it runs from a developer's checkout.
+# files in place with every deploy and rollback (detached HEAD at that commit). So a commit on
+# main configures the host as well as choosing its images: release.sh checks out commits on
+# origin/main only. Only the deploy drill turns this off (RECS_RELEASE_CHECKOUT=off): it runs
+# from a developer's checkout.
 checkout_managed() { [[ "${RECS_RELEASE_CHECKOUT:-on}" != off ]]; }
 
+# git_repo ARGS...: git in the checkout, without hooks (a commit that adds one must not get it
+# run by the checkout that brings it in).
+git_repo() { git -c core.hooksPath=/dev/null -C "$REPO_DIR" "$@"; }
+
 # require_clean_checkout: release.sh may move the checkout: this user owns it (git refuses
-# another user's repository) and no tracked file has local changes (a checkout would lose them,
-# or refuse halfway through a deploy). Untracked files (deploy/.env, history) are never touched.
+# another user's repository) and no tracked file has local changes, staged or not (a checkout
+# would lose them, or refuse halfway through a deploy).
 require_clean_checkout() {
-  checkout_managed || return 0
+  checkout_managed || { log "WARNING: RECS_RELEASE_CHECKOUT=off: the checkout is not moved, compose uses its files as they are"; return 0; }
   local owner me dirty
   owner="$(stat -c %U "$REPO_DIR")" me="$(id -un)"
   [[ "$owner" == "$me" ]] \
     || die "the checkout $REPO_DIR belongs to $owner, but release.sh runs as $me and moves it to the commit it deploys: sudo chown -R $me: $REPO_DIR"
-  dirty="$(git -C "$REPO_DIR" status --porcelain --untracked-files=no)" || die "git status failed in $REPO_DIR"
+  dirty="$(git_repo status --porcelain --untracked-files=no)" || die "git status failed in $REPO_DIR"
   [[ -z "$dirty" ]] \
     || die "the checkout has local changes to tracked files, and release.sh replaces them with the deployed commit's; commit or discard them (git status), nothing deployed:
 $dirty"
 }
 
-# checkout_commit REF: put commit REF's files in the working tree (detached HEAD), with a 022
-# umask: lib.sh's 077 would leave the config the containers mount unreadable to them. Nothing to
-# do when HEAD is already there. Returns non-zero on failure (it runs inside deploy's `if`).
+# require_checkout_ok SHA: release.sh may check out commit SHA (a full id): it is on origin/main,
+# and no file it adds to the working tree is in the way. git refuses to overwrite an untracked
+# file, but silently replaces an ignored one, and deploy/.env, deploy/history and the data are
+# ignored: a commit that tracked one of them must never reach a host that has it.
+require_checkout_ok() {
+  checkout_managed || return 0
+  local sha="$1" p in_way=()
+  git_repo merge-base --is-ancestor "$sha" origin/main 2>/dev/null \
+    || die "${sha:0:7} is not on origin/main (git fetch?): release.sh checks out its compose and config files, so it deploys commits on main only; nothing deployed"
+  while IFS= read -r -d '' p; do
+    [[ -e "$REPO_DIR/$p" || -L "$REPO_DIR/$p" ]] && in_way+=("$p")
+  done < <(git_repo diff -z --name-only --no-renames --diff-filter=A HEAD "$sha")
+  (( ${#in_way[@]} == 0 )) \
+    || die "${sha:0:7} adds files that already exist untracked (or ignored) in the checkout, and checking it out would replace them: ${in_way[*]}; move them away first, nothing deployed"
+}
+
+# checkout_commit SHA [--force]: put commit SHA's files (a full id) in the working tree, detached,
+# with a 022 umask: lib.sh's 077 would leave the config the containers mount unreadable to them.
+# Nothing to do when HEAD is already there, except with --force (a rollback: whatever a failed
+# checkout or deploy left in the tree is put back to SHA's). Returns non-zero on failure (it runs
+# inside deploy's `if`).
 checkout_commit() {
   checkout_managed || return 0
-  local sha head
-  sha="$(git -C "$REPO_DIR" rev-parse --verify --quiet --end-of-options "$1^{commit}")" \
-    || { log "unknown commit $1: cannot check it out"; return 1; }
-  head="$(git -C "$REPO_DIR" rev-parse HEAD)" || return 1
-  [[ "$head" != "$sha" ]] || return 0
-  (umask 022; git -C "$REPO_DIR" -c advice.detachedHead=false checkout --quiet --detach "$sha") \
-    || { log "git checkout ${sha:0:7} failed (the checkout is still at ${head:0:7})"; return 1; }
+  local sha="$1" force_opt=() head
+  [[ "${2:-}" == --force ]] && force_opt=(--force)
+  head="$(git_repo rev-parse HEAD)" || return 1
+  [[ "$head" != "$sha" || ${#force_opt[@]} -gt 0 ]] || return 0
+  (umask 022; git_repo -c advice.detachedHead=false checkout --quiet "${force_opt[@]}" --detach "$sha") \
+    || { log "git checkout ${sha:0:7} failed (HEAD still at ${head:0:7})"; return 1; }
   log "checkout: ${head:0:7} -> ${sha:0:7} (the compose and config files of the deployed commit)"
 }
 
@@ -237,7 +260,7 @@ if problems:
 # API cannot be asked: it never falls back to an older commit because of an API failure.
 latest_green_main() {
   local sha rc shas
-  git -C "$REPO_DIR" fetch --quiet origin || die "git fetch failed"
+  git_repo fetch --quiet origin || die "git fetch failed"
   shas="$(git -C "$REPO_DIR" rev-list --first-parent --max-count=20 origin/main)" \
     || die "cannot list commits on origin/main"
   for sha in $shas; do

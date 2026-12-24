@@ -22,7 +22,9 @@ run_as_deploy_user "$DEPLOY_DIR/release.sh" "$@"
 
 # The deploy checks out another commit, which can replace this file while it runs. That is safe:
 # git writes a changed file as a new file in its place, and bash keeps reading the one it opened
-# (deploy/tests/test_release_checkout.sh checks it).
+# (deploy/tests/test_release_checkout.sh checks it). So the release logic, and fetch-images.sh's
+# verification, are those of the commit the checkout was at when this started; smoke.sh, and
+# everything compose reads, are the new commit's.
 HISTORY="$HISTORY_FILE"
 rollback=1
 case "${1:-}" in
@@ -58,6 +60,23 @@ if [[ $# -eq 0 ]]; then
   image_args=(--verified-only)
 fi
 tag="$(short_sha "$1")"
+new_commit="$(git_repo rev-parse --verify --quiet --end-of-options "$1^{commit}")"
+
+# The checkout, before anything is fetched or built: the commit (and the one a rollback would go
+# back to) must be on origin/main, and nothing untracked may be in its way. With a SHA, fetch
+# first so origin/main is current (no SHA: latest_green_main just fetched).
+prev_commit=""
+if checkout_managed; then
+  if [[ $# -eq 1 && ${#image_args[@]} -eq 0 ]]; then
+    git_repo fetch --quiet origin || log "WARNING: git fetch failed; checking against the origin/main this checkout has"
+  fi
+  require_checkout_ok "$new_commit"
+  if [[ -n "$previous" && $rollback -eq 1 ]]; then
+    prev_commit="$(commit_id "$previous")" \
+      || die "the running version $previous is not exactly one commit in this repository, so a failed release could not roll back to its files; nothing deployed (git fetch, or deploy/release.sh --no-rollback $1)"
+    require_checkout_ok "$prev_commit"
+  fi
+fi
 
 obtain_images "$1" "${image_args[@]}"
 
@@ -67,7 +86,15 @@ obtain_images "$1" "${image_args[@]}"
 # train image first. The running version keeps serving in every case below.
 log "checking that $tag's recs-model can load the current model artifact"
 check_rc=0
-check_out="$(check_artifact "$tag")" || check_rc=$?
+# With the new commit's compose.yaml: the check runs model-check as that commit defines it.
+check_compose="$COMPOSE_FILE"
+if checkout_managed; then
+  check_compose="$(mktemp)"
+  git_repo show "$new_commit:deploy/compose.yaml" > "$check_compose" \
+    || { rm -f "$check_compose"; die "release $tag stopped before any change: cannot read its deploy/compose.yaml"; }
+fi
+check_out="$(COMPOSE_FILE="$check_compose" check_artifact "$tag")" || check_rc=$?
+[[ "$check_compose" == "$COMPOSE_FILE" ]] || rm -f "$check_compose"
 case "$check_rc" in
   0) ;;
   3) job_status artifact_check 1
@@ -82,11 +109,12 @@ if [[ -n "$artifact_version" ]]; then  # empty: the image predates --check (skip
   log "artifact $artifact_version (trained at $artifact_sha) loads with $tag"
 fi
 
-# deploy runs inside `if`, where `set -e` is off, so every step checks its own status.
+# deploy TAG COMMIT [--force]: deploy runs inside `if`, where `set -e` is off, so every step
+# checks its own status. The checkout comes first: TAG is only written once its files are there.
 deploy() {
   local t="$1"
   log "deploying $t"
-  checkout_commit "$t" || return 1
+  checkout_commit "$2" "${3:-}" || return 1
   env_set TAG "$t" || return 1
   compose up -d caddy api model || { log "docker compose up failed"; return 1; }
   # Every service must now run the new image (guards against a half-applied `up`).
@@ -103,7 +131,7 @@ deploy() {
   "$DEPLOY_DIR/smoke.sh"
 }
 
-if deploy "$tag"; then
+if deploy "$tag" "$new_commit"; then
   {
     if [[ -f "$HISTORY" ]]; then grep -v "^$tag " "$HISTORY" || true; fi  # grep: 1 = no other lines
     printf '%s %s\n' "$tag" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -132,9 +160,10 @@ fi
 
 log "release $tag FAILED"
 compose logs --no-color --tail 50 api model caddy >&2 || true
-if [[ $rollback -eq 1 && -n "$previous" && "$previous" != "$tag" ]] && images_present "$previous"; then
+if [[ $rollback -eq 1 && -n "$previous" && "$previous" != "$tag" ]] && images_present "$previous" \
+   && { [[ -n "$prev_commit" ]] || ! checkout_managed; }; then
   log "rolling back to $previous"
-  if deploy "$previous"; then
+  if deploy "$previous" "$prev_commit" --force; then
     log "rolled back to $previous; $tag is NOT deployed"
   else
     log "ROLLBACK TO $previous ALSO FAILED: the site is degraded. See deploy/runbooks/rollback.md"

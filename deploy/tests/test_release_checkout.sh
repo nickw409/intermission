@@ -5,11 +5,17 @@
 # commits A and B (B changes deploy/compose.yaml and release.sh itself):
 #   - B over A: the checkout is at B (detached) before `compose up`, and compose saw B's file
 #   - files the checkout writes are 0644 (lib.sh's umask 077 would hide them from the containers)
-#   - a failed smoke test rolls back to A's images and A's files; --no-rollback leaves B's
+#   - a failed smoke test rolls back to A's images and A's files, also when the failed run left
+#     changes in the tree or HEAD never moved; --no-rollback leaves B's
+#   - recs-model --check runs with the new commit's compose.yaml
+#   - refused before anything runs: a commit not on origin/main; a running TAG that is not one
+#     commit here (no rollback target) unless --no-rollback; a file the new commit adds that is
+#     already there untracked or ignored (git would silently replace an ignored one: deploy/.env)
 #   - release.sh changing between A and B (both past bash's 8 KiB buffer) does not break the run
 #     that moves the checkout
-#   - a checkout with local changes to tracked files, or owned by another user, is refused
-#     before anything changes (no compose, TAG and HEAD unchanged)
+#   - a checkout with local changes to tracked files (staged or not), owned by another user, or
+#     whose git status fails, is refused before any docker call (no compose, TAG and HEAD unchanged)
+#   - a checkout that fails: B never starts, and TAG is not written
 #   - re-deploying the running commit leaves HEAD alone; RECS_RELEASE_CHECKOUT=off never moves it
 #   - untracked files in the checkout survive a deploy
 #
@@ -43,19 +49,27 @@ cat > "$tmp/seed/deploy/smoke.sh" <<'EOF'
 #!/usr/bin/env bash
 t="$(sed -n 's/^TAG=//p' "$RECS_ENV_FILE" | tail -n 1)"
 echo "smoke $t" >> "$STUB_LOG"
-[[ "$t" != "${STUB_SMOKE_FAIL:-none}" ]]
+[[ "$t" != "${STUB_SMOKE_FAIL:-none}" ]] && exit 0
+# STUB_SMASH: a failing release that also left a change in a tracked file.
+[[ -z "${STUB_SMASH:-}" ]] || echo "# smashed" >> "$STUB_REPO/deploy/compose.yaml"
+exit 1
 EOF
-printf 'deploy/history\ndeploy/ops.lock\n' > "$tmp/seed/.gitignore"
+printf 'deploy/history\ndeploy/ops.lock\ndeploy/local.secret\n' > "$tmp/seed/.gitignore"
 echo "# compose A" > "$tmp/seed/deploy/compose.yaml"
 chmod 755 "$tmp/seed/deploy/"*.sh
 g -C "$tmp/seed" add -A && g -C "$tmp/seed" commit -qm A
 A="$(git -C "$tmp/seed" rev-parse HEAD)"
 echo "# compose B" > "$tmp/seed/deploy/compose.yaml"
 padded 224 > "$tmp/seed/deploy/release.sh"
-echo "# new in B" > "$tmp/seed/deploy/new-in-b.yml"   # a file B adds (see "checkout fails")
-g -C "$tmp/seed" add -A && g -C "$tmp/seed" commit -qm B
+echo "# new in B" > "$tmp/seed/deploy/new-in-b.yml"   # files B adds (see "in the way")
+echo "# from B" > "$tmp/seed/deploy/local.secret"     # ignored: tracked by B only by force
+g -C "$tmp/seed" add -A && g -C "$tmp/seed" add -f deploy/local.secret && g -C "$tmp/seed" commit -qm B
 B="$(git -C "$tmp/seed" rev-parse HEAD)"
 g -C "$tmp/seed" push -q "$tmp/origin.git" HEAD:main
+# S: a commit on another branch of origin, never on main.
+g -C "$tmp/seed" checkout -q -b side && echo "# compose S" > "$tmp/seed/deploy/compose.yaml" \
+  && g -C "$tmp/seed" commit -qam S && g -C "$tmp/seed" push -q "$tmp/origin.git" side
+S="$(git -C "$tmp/seed" rev-parse HEAD)"
 a="${A:0:7}" b="${B:0:7}"
 
 # ---- stubs ---------------------------------------------------------------------------------
@@ -65,6 +79,7 @@ mkdir -p "$tmp/bin"
 cat > "$tmp/bin/docker" <<'EOF'
 #!/usr/bin/env bash
 tag() { sed -n 's/^TAG=//p' "$RECS_ENV_FILE" | tail -n 1; }
+echo "$*" >> "$STUB_LOG.docker"
 case "$1 ${2:-}" in
   "image inspect") exit 0 ;;
   "inspect --format") echo "intermission-x:$(tag)"; exit 0 ;;
@@ -75,22 +90,37 @@ case "$a" in
   *" up -d "*) echo "up $(tag) $(cat "$STUB_REPO/deploy/compose.yaml") head=$(git -C "$STUB_REPO" rev-parse --short=7 HEAD)" >> "$STUB_LOG" ;;
   *" ps -q "*) echo "cid" ;;
   *" model-check --help "*) echo "usage: recs-model --check" ;;
-  *" model-check "*) printf 'version=v1\ngit_sha=%s\nmodels=knn\n' "$STUB_TRAINED_AT" ;;
+  *" model-check "*)
+    f=""; prev=""; for x in "$@"; do [[ "$prev" == -f ]] && f="$x"; prev="$x"; done
+    echo "check $(cat "$f")" >> "$STUB_LOG"
+    printf 'version=v1\ngit_sha=%s\nmodels=knn\n' "$STUB_TRAINED_AT" ;;
 esac
 exit 0
 EOF
 printf '#!/usr/bin/env bash\nexit 0\n' > "$tmp/bin/curl"
-chmod 755 "$tmp/bin/"*
+# git, on PATH first only where a case puts it there: STUB_GIT_FAIL=checkout makes a checkout
+# that is not --force write part of the tree and fail; STUB_GIT_FAIL=status fails git status.
+mkdir -p "$tmp/gitwrap"
+cat > "$tmp/gitwrap/git" <<EOF
+#!/usr/bin/env bash
+case " \$* " in
+  *" checkout "*) if [[ "\${STUB_GIT_FAIL:-}" == checkout && " \$* " != *" --force "* ]]; then
+                    echo "# half-written" >> "\$STUB_REPO/deploy/compose.yaml"; exit 1; fi ;;
+  *" status "*) [[ "\${STUB_GIT_FAIL:-}" != status ]] || exit 128 ;;
+esac
+exec $(command -v git) "\$@"
+EOF
+chmod 755 "$tmp/bin/"* "$tmp/gitwrap/git"
 
 # host [HEAD]: a fresh clone at HEAD (default A), running A.
 host() {
-  rm -rf "$tmp/repo" "$tmp/data" "$tmp/history" "$tmp/log"
+  rm -rf "$tmp/repo" "$tmp/data" "$tmp/history" "$tmp/log" "$tmp/log.docker"
   g clone -q "$tmp/origin.git" "$tmp/repo"
   git -C "$tmp/repo" checkout -q "${1:-$A}" 2>/dev/null || git -C "$tmp/repo" reset -q --hard "${1:-$A}"
   mkdir -p "$tmp/data"/{db,exports,posters,reports,artifacts}
   printf 'TAG=%s\nRECS_SITE_ORIGIN=http://x\nSMOKE_PASSWORD=r\nGRAFANA_ADMIN_PASSWORD=r\n' "$a" > "$tmp/env"
   chmod 600 "$tmp/env"
-  : > "$tmp/log"
+  : > "$tmp/log"; : > "$tmp/log.docker"
 }
 # rel ARGS... [-- VAR=value...]: run the checkout's release.sh; sets $rc and $out.
 rel() {
@@ -103,6 +133,8 @@ rel() {
   rc=$?
 }
 head_() { git -C "$tmp/repo" rev-parse HEAD; }
+# no_docker: release.sh made no docker call but the access probe (docker version).
+no_docker() { ! grep -qv '^version ' "$tmp/log.docker"; }
 tag_() { sed -n 's/^TAG=//p' "$tmp/env"; }
 
 echo "== B over A: the checkout moves to B before compose up"
@@ -116,6 +148,7 @@ grep -q 'compose A' "$tmp/log" && bad "compose up saw A's file" || ok "never A's
 [[ "$(stat -c %a "$tmp/repo/deploy/compose.yaml")" == 644 ]] && ok "changed file is 0644" || bad "mode $(stat -c %a "$tmp/repo/deploy/compose.yaml")"
 grep -q "release $b OK" <<<"$out" && ok "release OK logged" || bad "out: $out"
 grep -Eq 'command not found|syntax error' <<<"$out" && bad "the run read its replaced file: $out" || ok "no stray commands after the checkout"
+grep -qx "check # compose B" "$tmp/log" && ok "the artifact check ran with B's compose.yaml" || bad "log: $(cat "$tmp/log")"
 
 echo "== a failed smoke test: back to A's images and A's files"
 host
@@ -126,20 +159,66 @@ rel "$B" -- STUB_SMOKE_FAIL="$b"
 grep -qx "up $a # compose A head=$a" "$tmp/log" && ok "rollback's compose up saw A's file" || bad "log: $(cat "$tmp/log")"
 grep -q "rolled back to $a" <<<"$out" && ok "rollback logged" || bad "out: $out"
 
+echo "== a failed release that also changed a tracked file: the rollback puts A's files back"
+host
+rel "$B" -- STUB_SMOKE_FAIL="$b" STUB_SMASH=1
+[[ $rc -ne 0 && "$(head_)" == "$A" && "$(tag_)" == "$a" ]] && ok "back at A" || bad "rc=$rc head=$(head_) TAG=$(tag_)"
+[[ -z "$(git -C "$tmp/repo" status --porcelain --untracked-files=no)" ]] && ok "tree is exactly A's" || bad "tree: $(git -C "$tmp/repo" status --porcelain)"
+grep -q "rolled back to $a" <<<"$out" && ok "rollback logged" || bad "out: $out"
+
+echo "== a checkout that fails halfway: B never starts, the rollback restores A's files"
+host
+rel "$B" -- PATH="$tmp/gitwrap:$tmp/bin:$PATH" STUB_GIT_FAIL=checkout
+[[ $rc -ne 0 ]] && ok "exit non-zero" || bad "exit 0"
+grep -q "^up $b " "$tmp/log" && bad "B started: $(cat "$tmp/log")" || ok "B never started"
+[[ "$(head_)" == "$A" && "$(tag_)" == "$a" ]] && ok "still A" || bad "head=$(head_) TAG=$(tag_)"
+[[ -z "$(git -C "$tmp/repo" status --porcelain --untracked-files=no)" ]] && ok "half-written file put back" || bad "tree: $(git -C "$tmp/repo" status --porcelain)"
+grep -q 'git checkout .* failed' <<<"$out" && ok "says why" || bad "out: $out"
+host
+rel --no-rollback "$B" -- PATH="$tmp/gitwrap:$tmp/bin:$PATH" STUB_GIT_FAIL=checkout
+[[ $rc -ne 0 && "$(tag_)" == "$a" ]] && ok "--no-rollback: TAG not written" || bad "rc=$rc TAG=$(tag_)"
+grep -q "^up " "$tmp/log" && bad "compose up ran" || ok "--no-rollback: no compose up"
+
+echo "== a commit not on origin/main: refused before anything runs"
+host
+rel "$S"
+[[ $rc -ne 0 && "$(head_)" == "$A" && "$(tag_)" == "$a" ]] && ok "refused, nothing changed" || bad "rc=$rc head=$(head_) TAG=$(tag_)"
+no_docker && ok "no docker call" || bad "docker: $(cat "$tmp/log.docker")"
+grep -q 'not on origin/main' <<<"$out" && ok "says why" || bad "out: $out"
+
+echo "== a running TAG that is not a commit here: refused, unless --no-rollback"
+host
+sed -i "s/^TAG=.*/TAG=1234abc/" "$tmp/env"
+rel "$B"
+[[ $rc -ne 0 && "$(head_)" == "$A" ]] && ok "refused" || bad "rc=$rc head=$(head_)"
+no_docker && ok "no docker call" || bad "docker: $(cat "$tmp/log.docker")"
+grep -q 'could not roll back' <<<"$out" && ok "says why" || bad "out: $out"
+rel --no-rollback "$B"
+[[ $rc -eq 0 && "$(head_)" == "$B" ]] && ok "--no-rollback: deployed" || bad "rc=$rc head=$(head_): $out"
+
 echo "== --no-rollback: B's images and B's files stay"
 host
 rel --no-rollback "$B" -- STUB_SMOKE_FAIL="$b"
 [[ $rc -ne 0 && "$(head_)" == "$B" && "$(tag_)" == "$b" ]] && ok "B left in place" || bad "rc=$rc head=$(head_) TAG=$(tag_)"
 
-echo "== local changes to tracked files: refused before anything changes"
+echo "== local changes to tracked files, staged or not: refused before any docker call"
+for how in unstaged staged; do
+  host
+  echo "# local edit" >> "$tmp/repo/deploy/compose.yaml"
+  [[ $how == staged ]] && git -C "$tmp/repo" add deploy/compose.yaml
+  rel "$B"
+  [[ $rc -ne 0 ]] && ok "$how: exit non-zero" || bad "$how: exit 0"
+  [[ "$(head_)" == "$A" && "$(tag_)" == "$a" ]] && ok "$how: HEAD and TAG unchanged" || bad "$how: head=$(head_) TAG=$(tag_)"
+  no_docker && ok "$how: no docker call" || bad "$how: docker: $(cat "$tmp/log.docker")"
+  grep -q 'local changes' <<<"$out" && ok "$how: says why" || bad "$how: out: $out"
+  grep -q 'local edit' "$tmp/repo/deploy/compose.yaml" && ok "$how: the edit is kept" || bad "$how: edit lost"
+done
+
+echo "== git status fails: refused"
 host
-echo "# local edit" >> "$tmp/repo/deploy/compose.yaml"
-rel "$B"
-[[ $rc -ne 0 ]] && ok "exit non-zero" || bad "exit 0"
-[[ "$(head_)" == "$A" && "$(tag_)" == "$a" ]] && ok "HEAD and TAG unchanged" || bad "head=$(head_) TAG=$(tag_)"
-grep -q '^up ' "$tmp/log" && bad "compose up ran" || ok "no compose up"
-grep -q 'local changes' <<<"$out" && ok "says why" || bad "out: $out"
-grep -q 'local edit' "$tmp/repo/deploy/compose.yaml" && ok "the edit is kept" || bad "edit lost"
+rel "$B" -- PATH="$tmp/gitwrap:$tmp/bin:$PATH" STUB_GIT_FAIL=status
+[[ $rc -ne 0 && "$(head_)" == "$A" ]] && ok "refused" || bad "rc=$rc head=$(head_)"
+no_docker && ok "no docker call" || bad "docker: $(cat "$tmp/log.docker")"
 
 echo "== a checkout owned by another user: refused before anything changes"
 host
@@ -165,6 +244,11 @@ sed -i "s/^TAG=.*/TAG=$b/" "$tmp/env"
 rel "$B"
 [[ $rc -eq 0 && "$(head_)" == "$B" ]] && ok "checkout at B" || bad "rc=$rc head=$(head_)"
 
+echo "== RECS_RELEASE_CHECKOUT: only off turns it off"
+host
+rel "$B" -- RECS_RELEASE_CHECKOUT=no
+[[ $rc -eq 0 && "$(head_)" == "$B" ]] && ok "=no: still moved" || bad "rc=$rc head=$(head_)"
+
 echo "== RECS_RELEASE_CHECKOUT=off: the checkout never moves"
 host
 echo "# local edit" >> "$tmp/repo/deploy/compose.yaml"
@@ -172,16 +256,18 @@ rel "$B" -- RECS_RELEASE_CHECKOUT=off
 [[ $rc -eq 0 ]] && ok "exit 0" || bad "exit $rc: $out"
 [[ "$(head_)" == "$A" ]] && ok "checkout still at A" || bad "checkout at $(head_)"
 grep -q 'local edit' "$tmp/repo/deploy/compose.yaml" && ok "edit kept" || bad "edit lost"
+grep -q 'RECS_RELEASE_CHECKOUT=off' <<<"$out" && ok "warns" || bad "no warning: $out"
 
-echo "== the checkout fails (an untracked file B would overwrite): B is not started"
-host
-echo "# local, untracked" > "$tmp/repo/deploy/new-in-b.yml"
-rel "$B"
-[[ $rc -ne 0 ]] && ok "exit non-zero" || bad "exit 0"
-grep -q "^up $b " "$tmp/log" && bad "B started with A's files: $(cat "$tmp/log")" || ok "B never started"
-[[ "$(head_)" == "$A" && "$(tag_)" == "$a" ]] && ok "still A" || bad "head=$(head_) TAG=$(tag_)"
-grep -q 'git checkout .* failed' <<<"$out" && ok "says why" || bad "out: $out"
-[[ "$(cat "$tmp/repo/deploy/new-in-b.yml")" == "# local, untracked" ]] && ok "untracked file kept" || bad "untracked file overwritten"
+echo "== a file B adds is already there, untracked or ignored: refused before anything runs"
+for f in new-in-b.yml local.secret; do
+  host
+  echo "# local, keep" > "$tmp/repo/deploy/$f"
+  rel "$B"
+  [[ $rc -ne 0 && "$(head_)" == "$A" && "$(tag_)" == "$a" ]] && ok "$f: refused, nothing changed" || bad "$f: rc=$rc head=$(head_) TAG=$(tag_)"
+  no_docker && ok "$f: no docker call" || bad "$f: docker: $(cat "$tmp/log.docker")"
+  [[ "$(cat "$tmp/repo/deploy/$f")" == "# local, keep" ]] && ok "$f: kept" || bad "$f: replaced"
+  grep -q "deploy/$f" <<<"$out" && ok "$f: named" || bad "$f: out: $out"
+done
 
 echo "== untracked files survive"
 host
