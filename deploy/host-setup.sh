@@ -23,7 +23,8 @@
 #      (above). TAG must have recs-api's /metrics,
 #      or SiteDown would page on the first push.
 #   2. deploy/.env names the two bridges allowed out of the host (RECS_EGRESS_BRIDGE,
-#      RECS_ALERT_BRIDGE; the file's owner appends them, root never rewrites it). recs-api's
+#      RECS_ALERT_BRIDGE; the file's owner appends them, root never rewrites it; cosign's
+#      br-intm-verify, the third, is fixed). recs-api's
 #      network is recreated under its name (recs-api restarts) while there is no firewall yet:
 #      started first, the firewall would cut recs-api off from TMDB.
 #   3. The data directories: init-data.sh, every run, with RECS_OPS_OWNER = the deploy user.
@@ -246,6 +247,7 @@ for kv in "RECS_EGRESS_BRIDGE $DEFAULT_EGRESS egress" "RECS_ALERT_BRIDGE $DEFAUL
   read -r key value var <<<"$kv"
   if [[ -n "${!var}" ]]; then
     [[ "${!var}" =~ $BRIDGE_RE ]] || die "$key='${!var}' in deploy/.env is not a bridge name (letters, digits, . _ -, at most 15)"
+    [[ "${!var}" != br-intm-verify ]] || die "$key=br-intm-verify in deploy/.env is cosign's bridge (deploy/fetch-images.sh): give it its own"
     done_ "$key=${!var}"
   elif [[ "$mode" == check ]]; then
     todo "$key is not set in deploy/.env (want $key=$value)"

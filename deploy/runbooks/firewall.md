@@ -11,6 +11,7 @@ segment, so the host limits itself. Security audit item SA5-5.
 |---|---|---|
 | recs-api (the `egress` bridge) → internet | TCP 443 (TMDB) and DNS (port 53), public addresses only | everything else |
 | Alertmanager (the `alerts` bridge) → internet | TCP 443 (ntfy.sh, Healthchecks.io) and DNS (port 53), public addresses only | everything else |
+| cosign (the `br-intm-verify` bridge, which `deploy/fetch-images.sh` creates and runs cosign on) → internet | TCP 443 (ghcr.io, Sigstore) and DNS (port 53), public addresses only | everything else |
 | any other container (Caddy, Grafana, Prometheus, ...) → outside Docker | nothing | everything |
 | any container → LAN, tailnet | nothing, DNS included | everything |
 | any container → the host itself | replies only | every new connection (sshd, tailscaled, ...) |
@@ -26,6 +27,7 @@ a LAN with public IPv6 addresses, and Tailscale subnet routes), plus `RECS_FW_EX
 
 recs-api and Alertmanager resolve names through public resolvers (Quad9; `dns:` in
 `deploy/compose.yaml`), so no container ever needs the LAN's DNS server or Tailscale MagicDNS.
+cosign gets the same resolvers with `--dns` in `deploy/fetch-images.sh`.
 
 Every drop is counted. All of them except multicast are logged to the kernel log (at most 6 lines
 a minute per kind; addresses and ports only). The rules sit in their own nftables table,
@@ -105,7 +107,8 @@ are what it does, for reference and for fixing a step by hand.
    # Only if tailscaled was started with --port:
    # RECS_FW_TAILSCALE_PORT=41641
    ```
-4. Name the two bridges that may leave the host, recs-api's and Alertmanager's. Add to
+4. Name the two bridges that may leave the host, recs-api's and Alertmanager's (the third,
+   cosign's `br-intm-verify`, is fixed and needs no setting). Add to
    `deploy/.env`:
    ```bash
    RECS_EGRESS_BRIDGE=br-intm-egress
@@ -190,7 +193,10 @@ sudo journalctl -k | grep intermission-fw                         # what was dro
   first: `container_egress` drops to public addresses on port 443, from the alerts bridge's
   subnet (`docker network inspect intermission_alerts`), while the bridge is not named
   `br-intm-alerts` (`RECS_ALERT_BRIDGE` missing from `deploy/.env`, or the network not yet
-  recreated): that is Alertmanager failing to deliver alerts (`monitoring.md`).
+  recreated): that is Alertmanager failing to deliver alerts (`monitoring.md`). Likewise,
+  drops from `172.17.0.0/16` (Docker's default bridge) to port 53 or 443 during a release are a
+  `fetch-images.sh` from before cosign had its own network, or `build.sh`'s local fallback,
+  which cannot reach the internet from this host (`deploy.md`).
 - `lan_to_container`: something on the LAN or tailnet tried to reach a container directly.
 - `host_to_lan`: usually a new service on the host that wants the LAN; find out what before
   allowing it.
@@ -200,12 +206,14 @@ These drops do not raise an alert yet.
 
 ## Updating it
 
-The unit runs the installed copy, not the checkout. Install from `origin/main`, not from the
-working tree, and look at the change first:
+The unit runs the installed copy, not the checkout, and a deploy does not change it. The easy
+way: re-run `sudo RECS_DATA_DIR=/srv/intermission/data deploy/host-setup.sh`, which shows the
+diff against the deployed commit's files and asks before replacing each one. By hand, install
+the deployed commit's copy (`HEAD`: `release.sh` checks it out), never the working tree, and
+look at the change first (git as the checkout's owner, the deploy user):
 
 ```bash
-git fetch origin
-git show origin/main:deploy/firewall.sh > /tmp/intermission-firewall.new
+sudo -u deploy -H git -C /srv/intermission/repo show HEAD:deploy/firewall.sh > /tmp/intermission-firewall.new
 diff -u /usr/local/sbin/intermission-firewall /tmp/intermission-firewall.new
 sudo install -o root -g root -m 0755 /tmp/intermission-firewall.new /usr/local/sbin/intermission-firewall
 sudo systemctl start intermission-firewall.service
@@ -222,8 +230,8 @@ sudo intermission-firewall remove
 
 ## Tests
 
-`deploy/tests/test_firewall.sh` builds a fake host, two containers (one on the egress bridge, one
-not), a LAN, a tailnet peer and an internet from network namespaces. It checks that every path
+`deploy/tests/test_firewall.sh` builds a fake host, four containers (one on each of the egress,
+alerts and verify bridges, one on `docker0`), a LAN, a tailnet peer and an internet from network namespaces. It checks that every path
 works without the rules, applies the real script, and checks each allowed and dropped path above
 over IPv4 and IPv6. It also checks re-applying, repair after tampering, bad settings and removal.
 It never touches the machine's own firewall. The `deploy-config` job of `release.yml` runs it as

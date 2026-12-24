@@ -46,10 +46,10 @@ Commands below are for the production host: run them from the repo (`cd
 
 ### Set it up (once)
 
-**The quick way:** after `deploy/release.sh`, run
-`sudo RECS_DATA_DIR=/srv/intermission/data deploy/host-setup.sh` from the checkout (the data
-directory deploy/.env uses)
-(`cd /srv/intermission/repo`). It does steps 3 to 6 below, the firewall install (`firewall.md`)
+**The quick way:** after `deploy/release.sh` (which checks out the commit it deploys, so the
+checkout already has these files), run
+`sudo RECS_DATA_DIR=/srv/intermission/data deploy/host-setup.sh` from the checkout
+(`cd /srv/intermission/repo`; the data directory is the one deploy/.env uses). It does steps 3 to 6 below, the firewall install (`firewall.md`)
 and the first checks of step 7, and asks for what only you have: the Healthchecks.io ping URL
 (read hidden), the house's public IP, and a yes before each change. It offers a new ntfy topic
 for step 1. Do step 2 first or while it waits. Re-running it is safe: a finished host is left
@@ -66,10 +66,10 @@ The steps below are what it does, for reference and for fixing a step by hand.
    Under Integrations, keep email, and add ntfy with the same topic so a dead host also reaches
    your phone (Healthchecks then knows the topic too).
 3. **The firewall**: it must let Alertmanager's bridge out. Add
-   `RECS_ALERT_BRIDGE=br-intm-alerts` to `deploy/.env`, and install the updated script
-   (`firewall.md`, "Updating it"; the installed copy is root's and does not change with a
-   pull). Until both are done, alerts are dropped at the host.
-4. **The data directory**, after pulling the commit that has this section (it adds
+   `RECS_ALERT_BRIDGE=br-intm-alerts` to `deploy/.env`, and install the deployed commit's
+   script (`firewall.md`, "Updating it"; the installed copy is root's, and a deploy does not
+   change it). Until both are done, alerts are dropped at the host.
+4. **The data directory**, once a commit that has this section is deployed (it adds
    `data/ops/alerting`):
    ```bash
    cd /srv/intermission/repo

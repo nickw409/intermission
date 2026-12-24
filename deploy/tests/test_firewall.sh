@@ -6,10 +6,12 @@
 #   host  (this namespace)  the production host: runs deploy/firewall.sh
 #     br-intm-egress  172.30.0.1/24  fd30::1/64   recs-api's egress bridge (may reach the internet)
 #     br-intm-alerts  172.29.0.1/24  fd29::1/64   Alertmanager's bridge (may reach the internet)
+#     br-intm-verify  172.28.0.1/24  fd28::1/64   cosign's bridge (fetch-images.sh; may reach the internet)
 #     docker0         172.31.0.1/24  fd31::1/64   any other Docker bridge (may not)
 #     up0   192.168.77.2/24  198.51.100.2/24  fd77::2/64  2001:db8:77::2/64   the LAN uplink
 #   api   172.30.0.2  fd30::2   a container on the egress bridge
 #   am    172.29.0.2  fd29::2   Alertmanager, on the alerts bridge
+#   vf    172.28.0.2  fd28::2   cosign verifying a pulled image, on the verify bridge
 #   web   172.31.0.2  fd31::2   a container on docker0 (Caddy, Grafana, ...)
 #   lan   the router and the rest of the world, routed through up0:
 #         192.168.77.1  fd77::1          router (default gateway) and DNS resolver
@@ -60,7 +62,7 @@ bad() { echo "  FAIL: $*" >&2; fails=$((fails + 1)); }
 
 # --- topology ---
 ip link set lo up
-for ns in api am web lan; do
+for ns in api am vf web lan; do
 	ip netns add "$ns"
 	ip -n "$ns" link set lo up
 done
@@ -97,12 +99,13 @@ container() {
 }
 container api br-intm-egress 172.30.0 fd30
 container am br-intm-alerts 172.29.0 fd29
+container vf br-intm-verify 172.28.0 fd28
 container web docker0 172.31.0 fd31
 sysctl -qw net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1
 # Prime the neighbour tables: the first IPv6 packet on a new path waits about a second for
 # neighbour discovery, which a probe would otherwise read as a drop.
 for a in 192.168.77.1 192.168.77.50 fd77::1 2001:db8:77::1; do ping -c1 -W2 "$a" >/dev/null || true; done
-for ns in api am web; do
+for ns in api am vf web; do
 	for a in 203.0.113.10 2001:db8:ff::10; do ip netns exec "$ns" ping -c1 -W2 "$a" >/dev/null || true; done
 done
 
@@ -181,6 +184,7 @@ serve lan 22,53,80,443 53,67,123,5351,41641 203.0.113.10/53 2001:db8:ff::10/53
 serve host 2222 ""
 serve api 8080 ""
 serve am 9093 ""
+serve vf 9094 ""
 
 # run_probe FROM PROTO ADDR PORT [SPORT] -> the probe's exit code. FROM "host-nobody" runs it
 # on the host as uid 65534 (real root only).
@@ -229,6 +233,20 @@ am   tcp fd77::1         443  - blocked  # the router over IPv6 ULA
 am   tcp 100.101.102.103 22   - blocked  # a tailnet peer
 am   tcp 198.51.100.1    443  - blocked  # a LAN device on a public IPv4 subnet
 am   tcp 172.29.0.1      2222 - blocked  # the host, on the bridge address
+vf   tcp 203.0.113.10    443  - open     # cosign -> ghcr.io, Sigstore (TUF, Rekor)
+vf   tcp 2001:db8:ff::10 443  - open     # ... over IPv6
+vf   udp 203.0.113.10    53   - open     # cosign -> a public DNS resolver
+vf   tcp 203.0.113.10    53   - open     # ... over TCP
+vf   udp 2001:db8:ff::10 53   - open     # ... over IPv6
+vf   tcp 203.0.113.10    80   - blocked  # the internet on anything but 443 and 53
+vf   udp 192.168.77.1    53   - blocked  # the LAN's resolver
+vf   tcp 192.168.77.1    80   - blocked  # the router's admin page
+vf   tcp 192.168.77.50   443  - blocked  # another LAN device, even on 443
+vf   tcp fd77::1         443  - blocked  # the router over IPv6 ULA
+vf   tcp 100.101.102.103 22   - blocked  # a tailnet peer
+vf   tcp 198.51.100.1    443  - blocked  # a LAN device on a public IPv4 subnet
+vf   tcp 172.28.0.1      2222 - blocked  # the host, on the bridge address
+vf   tcp 192.168.77.2    2222 - blocked  # the host, on its LAN address
 web  tcp 203.0.113.10    443  - blocked  # any other container: no internet at all
 web  udp 203.0.113.10    53   - blocked  # ... not even DNS
 web  tcp 2001:db8:ff::10 443  - blocked  # ... over IPv6
@@ -236,6 +254,7 @@ web  tcp 192.168.77.1    80   - blocked  # ... nor the LAN
 web  tcp 172.31.0.1      2222 - blocked  # ... nor the host
 lan  tcp 172.30.0.2      8080 - blocked  # the LAN reaching a container directly
 lan  tcp 172.29.0.2      9093 - blocked  # ... Alertmanager on its bridge too
+lan  tcp 172.28.0.2      9094 - blocked  # ... cosign on the verify bridge too
 lan  tcp 192.168.77.2    2222 - open     # inbound from the LAN to the host (SSH) is untouched
 host tcp 203.0.113.10    80   - open     # the host may reach the internet freely
 host tcp 2001:db8:ff::10 443  - open     # ... over IPv6 too
@@ -368,7 +387,7 @@ before="$(nft -s list table inet intermission_fw)"
 for bad_env in 'RECS_FW_DNS=1.2.3.4;drop' 'RECS_FW_DNS=0.0.0.0/0' 'RECS_FW_EXTRA_BLOCK=10.0.0.0/8}' \
 	'RECS_FW_TAILSCALE_PORT=99999' 'RECS_FW_EGRESS_BRIDGE=br-"x"' 'RECS_FW_ALERT_BRIDGE=br-"x"' \
 	'RECS_FW_ALERT_BRIDGE=br-intm-alerts-too-long' 'RECS_FW_ALERT_BRIDGE=' \
-	'RECS_FW_ALERT_BRIDGE=br-intm-egress'; do
+	'RECS_FW_ALERT_BRIDGE=br-intm-egress' 'RECS_FW_EGRESS_BRIDGE=br-intm-verify' 'RECS_FW_ALERT_BRIDGE=br-intm-verify'; do
 	if env "$bad_env" "$here/firewall.sh" apply >"$tmp/out" 2>&1; then bad "$bad_env accepted"
 	else ok "$bad_env refused"; fi
 done
