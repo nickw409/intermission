@@ -331,6 +331,28 @@ moves_forward() {
   return 1
 }
 
+# require_build_network TAG: die when the host firewall (deploy/firewall.sh) is loaded, or its
+# timer is active and would load it again within 15 minutes. It lets no build step out (apt, npm,
+# Go modules, CMake fetches all run on Docker's default bridge), so a local build would only fail
+# part-way (#183). `firewall.sh apply` leaves its state file in /run (the default path: the
+# deploy user cannot read root's settings), and `remove` deletes it.
+require_build_network() {
+  local state="${RECS_FW_STATE:-/run/intermission-firewall.nft}" why
+  if [[ -e "$state" ]]; then
+    why="the host firewall is loaded ($state) and gives build steps no way out"
+  # Without systemd (WSL, CI containers) systemctl fails: the build may go on. The state file
+  # above is the main check; this one catches a firewall removed by hand with its timer running.
+  elif command -v systemctl >/dev/null && systemctl is-active --quiet intermission-firewall.timer 2>/dev/null; then
+    why="the host firewall's timer is active and would load the firewall again part-way through the build"
+  else
+    return 0
+  fi
+  die "images for $1 cannot be built on this host: $why." \
+    "If they are published and the registry was only unreachable, run deploy/release.sh <sha> again;" \
+    "otherwise publish them by re-running the release workflow for this commit on GitHub, then run" \
+    "deploy/release.sh <sha> (deploy/runbooks/deploy.md, \"Local builds under the host firewall\")"
+}
+
 # obtain_images COMMIT [--verified-only]: make intermission-*:<sha7> present. Order: already
 # loaded (trusted as is: only the docker group, which is root-equivalent, can load images); else
 # the CI-published set from GHCR, verified (fetch-images.sh); else, only when nothing is
@@ -353,6 +375,7 @@ obtain_images() {
     2) if [[ $verified_only -eq 1 ]]; then
          die "images for $tag: not available from the registry, and this release only deploys verified registry images (name the SHA to allow a local build)"
        fi
+       require_build_network "$tag"
        log "images for $tag: not available from the registry; building locally (deploy/build.sh)"
        "$DEPLOY_DIR/build.sh" "$1" ;;
     3) job_status image_verify 1

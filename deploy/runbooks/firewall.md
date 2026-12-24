@@ -195,8 +195,8 @@ sudo journalctl -k | grep intermission-fw                         # what was dro
   `br-intm-alerts` (`RECS_ALERT_BRIDGE` missing from `deploy/.env`, or the network not yet
   recreated): that is Alertmanager failing to deliver alerts (`monitoring.md`). Likewise,
   drops from `172.17.0.0/16` (Docker's default bridge) to port 53 or 443 during a release are a
-  `fetch-images.sh` from before cosign had its own network, or `build.sh`'s local fallback,
-  which cannot reach the internet from this host (`deploy.md`).
+  `fetch-images.sh` from before cosign had its own network, or a build started some other way
+  than `build.sh` (which refuses to run while this firewall is loaded, `deploy.md`).
 - `lan_to_container`: something on the LAN or tailnet tried to reach a container directly.
 - `host_to_lan`: usually a new service on the host that wants the LAN; find out what before
   allowing it.

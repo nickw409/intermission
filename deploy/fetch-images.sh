@@ -20,7 +20,8 @@
 #      a failed tag, or cosign's network (below) cannot be inspected or created, or exists with
 #      other settings. release.sh stops; a local build could not do better.
 #   2  not available: an image is not published (yet), the package is not public, or the
-#      registry cannot be reached. release.sh builds locally instead (deploy/build.sh).
+#      registry cannot be reached. release.sh builds locally instead (deploy/build.sh), unless
+#      the host firewall is loaded: no build step could get out, so it stops (#183).
 #   3  REFUSED: an image is there but fails verification (unsigned, another signer or commit,
 #      tampered). A security event, not a missing build: release.sh stops.
 # Cosign runs from a pinned image, so the host needs only Docker.
