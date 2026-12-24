@@ -200,12 +200,14 @@ These drops do not raise an alert yet.
 
 ## Updating it
 
-The unit runs the installed copy, not the checkout. Install from `origin/main`, not from the
-working tree, and look at the change first:
+The unit runs the installed copy, not the checkout, and a deploy does not change it. The easy
+way: re-run `sudo RECS_DATA_DIR=/srv/intermission/data deploy/host-setup.sh`, which shows the
+diff against the deployed commit's files and asks before replacing each one. By hand, install
+the deployed commit's copy (`HEAD`: `release.sh` checks it out), never the working tree, and
+look at the change first (git as the checkout's owner, the deploy user):
 
 ```bash
-git fetch origin
-git show origin/main:deploy/firewall.sh > /tmp/intermission-firewall.new
+sudo -u deploy -H git -C /srv/intermission/repo show HEAD:deploy/firewall.sh > /tmp/intermission-firewall.new
 diff -u /usr/local/sbin/intermission-firewall /tmp/intermission-firewall.new
 sudo install -o root -g root -m 0755 /tmp/intermission-firewall.new /usr/local/sbin/intermission-firewall
 sudo systemctl start intermission-firewall.service
