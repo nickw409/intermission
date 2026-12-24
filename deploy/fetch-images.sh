@@ -17,7 +17,8 @@
 # Exit codes (nothing is tagged on any failure; the pulled GHCR references are removed again):
 #   0  all five verified and tagged
 #   1  error: no permission to reach the Docker daemon (not the deploy user), an unknown commit,
-#      or a failed tag. release.sh stops; a local build could not do better.
+#      a failed tag, or cosign's network (below) cannot be inspected or created, or exists with
+#      other settings. release.sh stops; a local build could not do better.
 #   2  not available: an image is not published (yet), the package is not public, or the
 #      registry cannot be reached. release.sh builds locally instead (deploy/build.sh).
 #   3  REFUSED: an image is there but fails verification (unsigned, another signer or commit,
@@ -29,7 +30,9 @@
 # from the host, but cosign runs in a container, and the host firewall (deploy/firewall.sh) lets
 # only named bridges out. So cosign runs on its own network, intermission-verify, whose bridge
 # is br-intm-verify (TCP 443 and DNS to public addresses only), with the same public resolvers
-# as recs-api (deploy/compose.yaml). This script creates the network the first time.
+# as recs-api (deploy/compose.yaml). This script creates the network the first time. A release
+# runs the fetch-images.sh of the commit already deployed, so the first move to a commit with
+# this needs the one-time step in deploy/runbooks/deploy.md ("cosign's network").
 # shellcheck source=lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
@@ -52,27 +55,37 @@ tag="${full:0:7}"
 # docker_failed OUTPUT WHAT: stop (exit 1) after a docker command that is not about the registry.
 docker_failed() {
   printf '%s\n' "$1" | tail -n 2 >&2
-  if grep -q 'permission denied' <<<"$1"; then
+  if docker_denied "$1"; then
     die "cannot reach the Docker daemon (permission denied): run this as the deploy user, or another member of the docker group"
   fi
   die "$2"
 }
 
 # The verify network: created once, and never trusted if it exists with another driver or
-# bridge (cosign would then be blocked by the firewall, or let out some other way), or with
-# traffic between its containers allowed.
-want_net="bridge $VERIFY_BRIDGE icc=false"
-if net="$(docker network inspect --format \
-    '{{.Driver}} {{index .Options "com.docker.network.bridge.name"}} icc={{index .Options "com.docker.network.bridge.enable_icc"}}' \
-    "$VERIFY_NETWORK" 2>&1)"; then
-  [[ "$net" == "$want_net" ]] \
-    || die "network $VERIFY_NETWORK exists as '$net', not '$want_net': remove it (docker network rm $VERIFY_NETWORK) and run again"
+# bridge (cosign would then be blocked by the firewall, or let out some other way), as an
+# internal network (no way out: every verification would fail as REFUSED), or with traffic
+# between its containers allowed.
+want_net="bridge $VERIFY_BRIDGE icc=false internal=false"
+inspect_net() {
+  docker network inspect --format \
+    '{{.Driver}} {{index .Options "com.docker.network.bridge.name"}} icc={{index .Options "com.docker.network.bridge.enable_icc"}} internal={{.Internal}}' \
+    "$VERIFY_NETWORK" 2>&1
+}
+check_net() {
+  [[ "$1" == "$want_net" ]] \
+    || die "network $VERIFY_NETWORK exists as '$1', not '$want_net': remove it (docker network rm $VERIFY_NETWORK) and run again"
+}
+if net="$(inspect_net)"; then
+  check_net "$net"
 elif grep -Eq 'not found|No such network' <<<"$net"; then
   log "creating network $VERIFY_NETWORK (bridge $VERIFY_BRIDGE)"
-  out="$(docker network create --driver bridge \
+  if ! out="$(docker network create --driver bridge \
       --opt "com.docker.network.bridge.name=$VERIFY_BRIDGE" \
       --opt com.docker.network.bridge.enable_icc=false \
-      "$VERIFY_NETWORK" 2>&1)" || docker_failed "$out" "could not create network $VERIFY_NETWORK"
+      "$VERIFY_NETWORK" 2>&1)"; then
+    # Another run (fetch-images.sh can run outside release.sh's lock) may have created it.
+    if net="$(inspect_net)"; then check_net "$net"; else docker_failed "$out" "could not create network $VERIFY_NETWORK"; fi
+  fi
 else
   docker_failed "$net" "could not inspect network $VERIFY_NETWORK"
 fi

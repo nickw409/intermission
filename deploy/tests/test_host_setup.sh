@@ -382,6 +382,10 @@ echo 'RECS_EGRESS_BRIDGE=$(touch /tmp/pwned-bridge)' >> "$REPO/deploy/.env"
 out="$(answers | setup 2>&1)" && bad "exit 0" || ok "exit non-zero"
 grep -q 'not a bridge name' <<<"$out" && ok "says why" || bad "no reason: $out"
 synced_host
+echo 'RECS_ALERT_BRIDGE=br-intm-verify' >> "$REPO/deploy/.env"
+out="$(answers | setup 2>&1)" && bad "cosign's bridge: exit 0" || ok "cosign's bridge: exit non-zero"
+grep -q "cosign's bridge" <<<"$out" && ok "cosign's bridge: says why" || bad "cosign's bridge: no reason: $out"
+synced_host
 printf 'RECS_EGRESS_BRIDGE="br-intm-egress"\nRECS_ALERT_BRIDGE='"'"'br-intm-alerts'"'"'\n' >> "$REPO/deploy/.env"
 out="$(answers | setup 2>&1)" && ok "quoted names: exit 0" || bad "quoted names: exit non-zero: $out"
 [[ "$(grep -c BRIDGE "$REPO/deploy/.env")" == 2 ]] && ok ".env not appended to" || bad ".env: $(cat "$REPO/deploy/.env")"

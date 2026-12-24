@@ -36,6 +36,10 @@ reg="ghcr.io/nickw409"
 #                               with that driver, bridge name and ICC option (unset: no such network)
 #   STUB_NET_CREATE_FAIL=1      `docker network create` fails
 #   STUB_NET_INSPECT_FAIL=1     `docker network inspect` fails, not because the network is missing
+#   STUB_NET_RACE=1             the network is missing, but `docker network create` finds it
+#                               created meanwhile (by another run): inspect then finds it
+#   STUB_ONLY_PULL_DENIED=1     only `docker pull` is refused by the daemon socket
+#   STUB_NET_OLD_CLI=1          a missing network is reported as older Docker CLIs do
 mkdir -p "$tmp/bin"
 cat > "$tmp/bin/docker" <<'EOF'
 #!/usr/bin/env bash
@@ -47,16 +51,23 @@ case "$1" in
   network)
     [[ -n "${STUB_PULL_DENIED:-}" ]] && denied
     case "$2" in
-      inspect) [[ -n "${STUB_NET_INSPECT_FAIL:-}" ]] && { echo "Error response from daemon: context deadline exceeded" >&2; exit 1; }
+      inspect)
+        # Only the exact question fetch-images.sh asks gets an answer.
+        want='--format {{.Driver}} {{index .Options "com.docker.network.bridge.name"}} icc={{index .Options "com.docker.network.bridge.enable_icc"}} internal={{.Internal}} intermission-verify'
+        [[ "${*:3}" == "$want" ]] || { echo "stub: unexpected inspect: ${*:3}" >&2; exit 1; }
+        [[ -n "${STUB_NET_OLD_CLI:-}" && -z "${STUB_NET:-}" ]] && { echo "Error: No such network: intermission-verify" >&2; exit 1; }
+        [[ -n "${STUB_NET_RACE:-}" && -e "$STUB_LOG.raced" ]] && { echo "bridge br-intm-verify icc=false internal=false"; exit 0; }
+        [[ -n "${STUB_NET_INSPECT_FAIL:-}" ]] && { echo "Error response from daemon: context deadline exceeded" >&2; exit 1; }
         [[ -n "${STUB_NET:-}" ]] || { echo "Error response from daemon: network ${*: -1} not found" >&2; exit 1; }
         echo "$STUB_NET"; exit 0 ;;
-      create) [[ -n "${STUB_NET_CREATE_FAIL:-}" ]] && { echo "Error response from daemon: failed to create network" >&2; exit 1; }
+      create) [[ -n "${STUB_NET_RACE:-}" ]] && { touch "$STUB_LOG.raced"; echo "Error response from daemon: network with name intermission-verify already exists" >&2; exit 1; }
+        [[ -n "${STUB_NET_CREATE_FAIL:-}" ]] && { echo "Error response from daemon: failed to create network" >&2; exit 1; }
         echo "0123456789ab"; exit 0 ;;
     esac
     exit 1 ;;
   pull)
     ref="${*: -1}"; repo="${ref%:*}"; name="${repo##*/intermission-}"
-    [[ -n "${STUB_PULL_DENIED:-}" ]] && denied
+    [[ -n "${STUB_PULL_DENIED:-}${STUB_ONLY_PULL_DENIED:-}" ]] && denied
     [[ -n "${STUB_PULL_REG_DENIED:-}" ]] && { echo "Error response from daemon: denied: requested access to the resource is denied" >&2; exit 1; }
     is STUB_PULL_FAIL "$ref" && { echo "Error response from daemon: manifest unknown"; exit 1; }
     echo "$name: Pulling from nickw409/intermission-$name"
@@ -126,7 +137,8 @@ grep -v "intermission-[a-z]*@sha256:[0-9a-f]\{64\}$" <<<"$verify_lines" | grep -
 grep -v 'cosign/cosign:v[0-9.]*@sha256:[0-9a-f]\{64\} verify ' <<<"$verify_lines" | grep -q . \
   && bad "cosign image not pinned by digest" || ok "cosign image pinned by digest"
 for flag in --read-only "--cap-drop ALL" "--security-opt no-new-privileges:true"; do
-  [[ "$(grep -cF -- "$flag" <<<"$verify_lines")" -eq 5 ]] && ok "cosign container: $flag" || bad "cosign container lacks $flag"
+  [[ "$(grep -cE -- "^run .*$flag .*cosign/cosign:v[0-9.]+@sha256:[0-9a-f]{64} verify " <<<"$verify_lines")" -eq 5 ]] \
+    && ok "cosign container: $flag" || bad "cosign container lacks $flag (before the image)"
 done
 
 echo "== cosign runs on its own network, the one bridge the host firewall lets it out of"
@@ -145,16 +157,24 @@ first_create="$(grep -n '^network create ' "$tmp/log" | head -1 | cut -d: -f1)"
 first_run="$(grep -n '^run ' "$tmp/log" | head -1 | cut -d: -f1)"
 ((first_create < first_run)) && ok "created before cosign runs" || bad "created at line $first_create, cosign at $first_run"
 verify_lines="$(grep '^run ' "$tmp/log")"
+# Docker's options, so before the image: after it they would be cosign's arguments.
 for flag in "--network intermission-verify" "--dns 9.9.9.9" "--dns 149.112.112.112"; do
-  [[ "$(grep -cF -- "$flag" <<<"$verify_lines")" -eq 5 ]] && ok "cosign container: $flag" || bad "cosign container lacks $flag"
+  [[ "$(grep -cE -- "^run .*$flag .*cosign/cosign:v[0-9.]+@sha256:[0-9a-f]{64} verify " <<<"$verify_lines")" -eq 5 ]] \
+    && ok "cosign container: $flag" || bad "cosign container lacks $flag (before the image)"
 done
 
-run_fetch STUB_NET="bridge $fw_bridge icc=false"
+run_fetch STUB_NET_OLD_CLI=1
+[[ $rc -eq 0 ]] && ok "older CLI's 'No such network': exit 0" || bad "older CLI: exit $rc: $out"
+grep -q '^network create ' "$tmp/log" && ok "older CLI: network created" || bad "older CLI: not created"
+
+run_fetch STUB_NET="bridge $fw_bridge icc=false internal=false"
 [[ $rc -eq 0 ]] && ok "existing network: exit 0" || bad "existing network: exit $rc: $out"
 grep -q '^network create ' "$tmp/log" && bad "re-created an existing network" || ok "existing network reused"
 
-for net in "bridge br-other icc=false" "bridge  icc=false" "macvlan $fw_bridge icc=false" \
-    "bridge $fw_bridge icc=true" "bridge $fw_bridge icc=" "bridge $fw_bridge"; do
+for net in "bridge br-other icc=false internal=false" "bridge  icc=false internal=false" \
+    "macvlan $fw_bridge icc=false internal=false" "bridge $fw_bridge icc=true internal=false" \
+    "bridge $fw_bridge icc= internal=false" "bridge $fw_bridge icc=false internal=true" \
+    "bridge $fw_bridge icc=false"; do
   run_fetch STUB_NET="$net"
   [[ $rc -eq 1 ]] && ok "network '$net': exit 1" || bad "network '$net': exit $rc"
   grep -q 'intermission-verify' <<<"$out" && ok "network '$net': named in the error" || bad "network '$net': message: $out"
@@ -165,7 +185,13 @@ run_fetch STUB_NET_INSPECT_FAIL=1
 [[ $rc -eq 1 ]] && ok "network inspect fails: exit 1" || bad "network inspect fails: exit $rc"
 grep -q '^pull \|^network create ' "$tmp/log" && bad "went on after a failed inspect" || ok "stopped after a failed inspect"
 
+run_fetch STUB_NET_RACE=1
+[[ $rc -eq 0 ]] && ok "created by another run meanwhile: exit 0" || bad "create race: exit $rc: $out"
+rm -f "$tmp/log.raced"
+
 run_fetch STUB_NET_CREATE_FAIL=1
+grep -q 'could not create network' <<<"$out" && ok "says it could not create it" || bad "create failure message: $out"
+grep -q 'docker group' <<<"$out" && bad "create failure misreported as a permission problem" || ok "no docker-group hint"
 [[ $rc -eq 1 ]] && ok "network create fails: exit 1" || bad "network create fails: exit $rc"
 grep -q '^pull ' "$tmp/log" && bad "pulled without a network" || ok "nothing pulled"
 
@@ -191,6 +217,12 @@ run_fetch STUB_PULL_DENIED=1
 grep -q 'docker group' <<<"$out" && ok "names the docker group" || bad "no docker-group hint: $out"
 grep -q 'no published image' <<<"$out" && bad "misreported as not published: $out" || ok "not reported as unpublished"
 [[ "$(tags_made)" -eq 0 ]] && ok "no tags" || bad "$(tags_made) tags made"
+
+echo "== the daemon refuses only the pull: still a hard error (exit 1)"
+run_fetch STUB_ONLY_PULL_DENIED=1
+[[ $rc -eq 1 ]] && ok "exit 1" || bad "exit $rc"
+grep -q 'docker group' <<<"$out" && ok "names the docker group" || bad "no docker-group hint: $out"
+grep -q '^network create ' "$tmp/log" && ok "got past the network" || bad "stopped before pulling"
 
 echo "== registry denies access (private package): still 'not available' (exit 2)"
 run_fetch STUB_PULL_REG_DENIED=1

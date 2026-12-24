@@ -11,7 +11,7 @@ segment, so the host limits itself. Security audit item SA5-5.
 |---|---|---|
 | recs-api (the `egress` bridge) → internet | TCP 443 (TMDB) and DNS (port 53), public addresses only | everything else |
 | Alertmanager (the `alerts` bridge) → internet | TCP 443 (ntfy.sh, Healthchecks.io) and DNS (port 53), public addresses only | everything else |
-| cosign (the `br-intm-verify` bridge, while `deploy/fetch-images.sh` verifies a release's images) → internet | TCP 443 (ghcr.io, Sigstore) and DNS (port 53), public addresses only | everything else |
+| cosign (the `br-intm-verify` bridge, which `deploy/fetch-images.sh` creates and runs cosign on) → internet | TCP 443 (ghcr.io, Sigstore) and DNS (port 53), public addresses only | everything else |
 | any other container (Caddy, Grafana, Prometheus, ...) → outside Docker | nothing | everything |
 | any container → LAN, tailnet | nothing, DNS included | everything |
 | any container → the host itself | replies only | every new connection (sshd, tailscaled, ...) |
@@ -26,7 +26,8 @@ those), plus every subnet in any of the host's routing tables that is not Docker
 a LAN with public IPv6 addresses, and Tailscale subnet routes), plus `RECS_FW_EXTRA_BLOCK`.
 
 recs-api and Alertmanager resolve names through public resolvers (Quad9; `dns:` in
-`deploy/compose.yaml`; cosign gets the same with `--dns` in `deploy/fetch-images.sh`), so no container ever needs the LAN's DNS server or Tailscale MagicDNS.
+`deploy/compose.yaml`), so no container ever needs the LAN's DNS server or Tailscale MagicDNS.
+cosign gets the same resolvers with `--dns` in `deploy/fetch-images.sh`.
 
 Every drop is counted. All of them except multicast are logged to the kernel log (at most 6 lines
 a minute per kind; addresses and ports only). The rules sit in their own nftables table,
@@ -106,7 +107,8 @@ are what it does, for reference and for fixing a step by hand.
    # Only if tailscaled was started with --port:
    # RECS_FW_TAILSCALE_PORT=41641
    ```
-4. Name the two bridges that may leave the host, recs-api's and Alertmanager's. Add to
+4. Name the two bridges that may leave the host, recs-api's and Alertmanager's (the third,
+   cosign's `br-intm-verify`, is fixed and needs no setting). Add to
    `deploy/.env`:
    ```bash
    RECS_EGRESS_BRIDGE=br-intm-egress
@@ -228,8 +230,8 @@ sudo intermission-firewall remove
 
 ## Tests
 
-`deploy/tests/test_firewall.sh` builds a fake host, two containers (one on the egress bridge, one
-not), a LAN, a tailnet peer and an internet from network namespaces. It checks that every path
+`deploy/tests/test_firewall.sh` builds a fake host, four containers (one on each of the egress,
+alerts and verify bridges, one on `docker0`), a LAN, a tailnet peer and an internet from network namespaces. It checks that every path
 works without the rules, applies the real script, and checks each allowed and dropped path above
 over IPv4 and IPv6. It also checks re-applying, repair after tampering, bad settings and removal.
 It never touches the machine's own firewall. The `deploy-config` job of `release.yml` runs it as

@@ -127,10 +127,8 @@ After an ImageVerifyRefused alert:
 1. Run `deploy/fetch-images.sh <sha>` by hand; it prints cosign's error.
 2. If the error is a network failure reaching `tuf-repo-cdn.sigstore.dev` or `rekor.sigstore.dev`
    (a Sigstore outage, not tampering), wait and re-run `release.sh <sha>`. If it fails at once
-   with a DNS timeout instead, check that the host firewall lets cosign's bridge out:
-   `ip link show br-intm-verify` exists, and `sudo intermission-firewall status | grep
-   br-intm-verify` lists it (an older `intermission-firewall` does not: re-run
-   `deploy/host-setup.sh`, `firewall.md`).
+   with a DNS timeout instead, cosign is probably being blocked by the host firewall: see
+   "cosign's network" below.
 3. Otherwise treat it as a possible compromise of the registry or of CI. Do not deploy that
    commit, do not build it locally to "get around" the check, and look at the `release` run for
    that commit (its job summary lists the index digests it signed) against what GHCR serves.
@@ -174,6 +172,41 @@ release waits at most 2 minutes for it (`RELEASE_LOCK_WAIT`), then stops and nam
 
 Development uses a separate compose project (`intermission-dev`), port 127.0.0.1:8088 and data
 directory `data/dev/` (see `deploy/compose.dev.yaml`), so it never touches production.
+
+### cosign's network
+
+The host firewall lets no container out except from named bridges, so cosign runs on its own
+network, `intermission-verify` (bridge `br-intm-verify`), which `fetch-images.sh` creates the
+first time and the firewall lets out on TCP 443 and DNS to public addresses only. Both halves
+must be on the host: `ip link show br-intm-verify` exists (after a first run), and
+`sudo intermission-firewall status | grep br-intm-verify` finds it in the loaded rules.
+
+A release runs the `fetch-images.sh` of the commit that is deployed, and `host-setup.sh` installs
+that commit's firewall. So the first move from a commit without this (before the
+`br-intm-verify` change) to one with it fails as REFUSED, and re-running `host-setup.sh` does not
+help yet. Once, for that move, use the new commit's two files directly (`<sha>` is the commit to
+deploy; git as the checkout's owner, the deploy user):
+
+```bash
+cd /srv/intermission/repo
+sudo -u deploy -H git fetch origin main
+# 1. the new firewall (look at the diff first)
+sudo -u deploy -H git show <sha>:deploy/firewall.sh > /tmp/intermission-firewall.new
+diff -u /usr/local/sbin/intermission-firewall /tmp/intermission-firewall.new
+sudo install -o root -g root -m 0755 /tmp/intermission-firewall.new /usr/local/sbin/intermission-firewall
+sudo systemctl start intermission-firewall.service
+sudo intermission-firewall status | grep br-intm-verify
+# 2. the new fetch-images.sh, from a temporary worktree: it verifies and tags the images
+sudo -u deploy -H git worktree add --detach /tmp/intm-verify <sha>
+sudo -u deploy -H /tmp/intm-verify/deploy/fetch-images.sh <sha>
+sudo -u deploy -H git worktree remove /tmp/intm-verify
+# 3. the release finds the verified images and deploys them
+deploy/release.sh <sha>
+```
+
+Rolling back to a commit from before this change brings the problem back for the next release
+(that commit's `fetch-images.sh` runs cosign on Docker's default bridge): roll forward with the
+same steps.
 
 ### Retrain detection
 
