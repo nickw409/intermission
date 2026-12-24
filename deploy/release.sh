@@ -147,4 +147,4 @@ exit 1
 # On one line, so bash has read it before main runs; exit in case main ever returns, so bash
 # never reads on from a file the checkout may have replaced.
 # shellcheck disable=SC2317
-main "$@"; exit
+{ main "$@"; exit; }
