@@ -63,7 +63,8 @@ applies when nothing is published.
    pulls and verifies the set CI published (`deploy/fetch-images.sh <sha>`, see "Images from the
    registry" below). Only if nothing is published for the commit does it build them from a clean
    `git worktree` of the commit (`deploy/build.sh <sha>`; ~10 min cold on the desktop, C++
-   dominates; much longer on the Pi). Published images that **fail verification stop the
+   dominates; much longer on the Pi), and not at all while the host firewall is loaded ("Local
+   builds under the host firewall" below). Published images that **fail verification stop the
    release**. It logs which path it took,
 3. runs the new image's `recs-model --check` against the artifact `CURRENT` points at (see
    "Retrain detection" below) and **stops, changing nothing,** if it would not load or the check
@@ -119,7 +120,7 @@ handled by kind:
 | `fetch-images.sh` exit | Meaning | `release.sh` |
 |---|---|---|
 | 1, error | No permission to reach the Docker daemon (not the deploy user, or not in the `docker` group), an unknown commit, or another unexpected failure | **Stops**, no local build |
-| 2, not available | Not published (yet), a package not public, the pull output had no single digest, or no network | Builds locally with `build.sh` |
+| 2, not available | Not published (yet), a package not public, the pull output had no single digest, or no network | Builds locally with `build.sh`; with the host firewall loaded, **stops** instead (below) |
 | 3, **REFUSED** | Published images that fail verification: unsigned, another signer or commit, tampered | **Stops** before any change, writes `image_verify` status 1, which fires **ImageVerifyRefused** (`page`) |
 
 After an ImageVerifyRefused alert:
@@ -143,9 +144,34 @@ They belong on the host's outbound allowlist (#98). Docker pulls from the host i
 runs in a container on the `intermission-verify` network, whose bridge `br-intm-verify` the host
 firewall lets out on TCP 443 and DNS to public addresses only (`firewall.md`), resolving through
 Quad9 like recs-api. The `build.sh` fallback needs more: Docker Hub and `gcr.io` for the base
-images, `snapshot.ubuntu.com` and the npm and Go module proxies. Its build containers run on
-Docker's default bridge, which the host firewall does not let out, so on the production host the
-fallback cannot run, and every release needs a published image set.
+images, `snapshot.ubuntu.com` and the Ubuntu archive (plain HTTP), and the npm and Go module
+proxies. Its build steps run on Docker's default bridge, which the host firewall does not let out.
+
+### Local builds under the host firewall
+
+While the host firewall is loaded (`firewall.md`), `build.sh`, and `release.sh`'s fallback to it,
+stop at once with "cannot be built on this host" instead of failing half an hour into a build
+(#183). They tell by the state file `intermission-firewall apply` leaves in `/run`. So on the
+production host every release needs a published image set:
+
+1. Publish it: open the `release` workflow run for that commit on GitHub (Actions → release,
+   push to `main`) and re-run its failed jobs, or `gh run rerun <run-id> --failed` from a machine
+   with GitHub credentials (the Pi has none). Then run `release.sh <sha>` again.
+2. Only if it cannot be published (a commit older than the publish jobs, say), build it with the
+   firewall lifted for the build. While it is lifted, containers are not kept off the LAN, so
+   keep it short and put it back straight after. Stop the timer too: it re-applies the rules
+   every 15 minutes, which would cut a long build off part-way.
+
+   ```bash
+   sudo systemctl stop intermission-firewall.timer
+   sudo intermission-firewall remove
+   deploy/build.sh <sha>
+   sudo systemctl start intermission-firewall.service intermission-firewall.timer
+   sudo intermission-firewall check && echo firewall back
+   deploy/release.sh <sha>
+   ```
+
+   `release.sh` finds the images loaded and deploys them.
 
 Not every `main` commit is guaranteed an image set: a publish can fail (the `release` run is
 red), and commits older than the publish jobs have none. Those fall back to `build.sh`.
@@ -157,7 +183,8 @@ builds locally.
 
 **Rolling back to an image older than the registry switch** (commits before the publish jobs
 existed, or more than the packages keep): nothing is published for them, so `release.sh <sha>`
-falls back to `build.sh` and builds them on the host. On arm64 (the Pi), only commits that
+falls back to `build.sh` and builds them on the host (on the production host only with the
+firewall lifted for the build: "Local builds under the host firewall"). On arm64 (the Pi), only commits that
 build with `-ffp-contract=off` produce models bit-identical to the x86 training build
 (`docs/plans/2026-11-12-pi-migration.md` §2.1); roll back no further than that.
 

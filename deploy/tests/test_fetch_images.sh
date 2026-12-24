@@ -278,7 +278,7 @@ status_file="$tmp/data/ops/textfile/intermission_job_image_verify.prom"
 run_obtain() {
   : > "$tmp/log"; rm -f "$tmp/present" "$status_file"
   out="$(env PATH="$tmp/bin2:$PATH" STUB_LOG="$tmp/log" STUB_PRESENT="$tmp/present" \
-    RECS_DATA_DIR="$tmp/data" RECS_ENV_FILE="$tmp/no-env" "$@" \
+    RECS_DATA_DIR="$tmp/data" RECS_ENV_FILE="$tmp/no-env" RECS_FW_STATE="$tmp/no-fw-state" "$@" \
     bash -c "source '$repo/deploy/lib.sh'; obtain_images HEAD" 2>&1)"
   rc=$?
 }
@@ -310,6 +310,44 @@ run_obtain STUB_fetch_images_RC=1
 
 run_obtain STUB_fetch_images_RC=2 STUB_build_RC=1
 [[ $rc -ne 0 ]] && ok "not available and build fails: exit non-zero" || bad "exit 0"
+
+echo "== the host firewall is loaded: no local build, a clear reason instead (#183)"
+# firewall.sh apply leaves its state file; the firewall gives build steps no way out.
+touch "$tmp/fw-state"
+run_obtain STUB_fetch_images_RC=2 RECS_FW_STATE="$tmp/fw-state"
+[[ $rc -eq 1 ]] && ok "exit 1" || bad "exit $rc"
+[[ "$(calls)" == "fetch-images " ]] && ok "build.sh never run" || bad "calls=$(calls)"
+grep -q 'host firewall' <<<"$out" && ok "names the host firewall" || bad "no reason: $out"
+grep -q 'release workflow' <<<"$out" && ok "says to publish the images" || bad "no way forward: $out"
+grep -q 'building locally' <<<"$out" && bad "claims to build locally: $out" || ok "does not claim a build"
+run_obtain RECS_FW_STATE="$tmp/fw-state"
+[[ $rc -eq 0 && "$(calls)" == "fetch-images " ]] && ok "verified images still deploy under the firewall" || bad "rc=$rc calls=$(calls)"
+
+echo "== build.sh under the host firewall"
+mkdir -p "$tmp/bin3"
+cat > "$tmp/bin3/docker" <<'EOF'
+#!/usr/bin/env bash
+# Records every call; no image exists except for build.sh's closing summary (inspect --format).
+printf '%s\n' "$*" >> "$STUB_LOG"
+[[ "$1 $2" == "image inspect" && "$*" != *--format* ]] && exit 1
+exit 0
+EOF
+chmod +x "$tmp/bin3/docker"
+run_build() {
+  : > "$tmp/log"
+  out="$(env PATH="$tmp/bin3:$PATH" STUB_LOG="$tmp/log" RECS_ENV_FILE="$tmp/no-env" "$@" \
+    "$here/build.sh" "$full" 2>&1)"
+  rc=$?
+}
+wt_before="$(git -C "$here" worktree list | wc -l)"
+run_build RECS_FW_STATE="$tmp/fw-state"
+[[ $rc -eq 1 ]] && ok "exit 1" || bad "exit $rc: $out"
+grep -q '^build ' "$tmp/log" && bad "ran docker build" || ok "no docker build"
+[[ "$(git -C "$here" worktree list | wc -l)" == "$wt_before" ]] && ok "no worktree made" || bad "a worktree was made"
+grep -q 'host firewall' <<<"$out" && ok "names the host firewall" || bad "no reason: $out"
+run_build RECS_FW_STATE="$tmp/no-fw-state"
+[[ $rc -eq 0 ]] && ok "no firewall: builds" || bad "no firewall: exit $rc: $out"
+[[ "$(grep -c '^build ' "$tmp/log")" -eq 5 ]] && ok "no firewall: 5 docker builds" || bad "builds: $(grep -c '^build ' "$tmp/log")"
 
 if [[ $fails -gt 0 ]]; then
   echo "$fails check(s) failed" >&2
