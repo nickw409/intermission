@@ -333,6 +333,7 @@ host
 mkdir -p "$tmp/elsewhere" && ln -s "$tmp/elsewhere" "$tmp/repo/deploy/space dir"
 rel "$B"
 [[ $rc -ne 0 && "$(head_)" == "$A" && -z "$(ls -A "$tmp/elsewhere")" ]] && ok "symlinked directory: refused, nothing written through it" || bad "rc=$rc head=$(head_) elsewhere: $(ls -A "$tmp/elsewhere")"
+no_docker && ok "symlinked directory: refused before any docker call" || bad "docker: $(cat "$tmp/log.docker")"
 
 echo "== a local change hidden from git status (skip-worktree): refused, kept"
 host
