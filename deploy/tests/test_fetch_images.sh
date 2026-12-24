@@ -286,7 +286,7 @@ calls() { tr '\n' ' ' < "$tmp/log"; }
 
 : > "$tmp/log"; touch "$tmp/present"
 out="$(env PATH="$tmp/bin2:$PATH" STUB_LOG="$tmp/log" STUB_PRESENT="$tmp/present" RECS_DATA_DIR="$tmp/data" \
-  RECS_ENV_FILE="$tmp/no-env" bash -c "source '$repo/deploy/lib.sh'; obtain_images HEAD" 2>&1)"; rc=$?
+  RECS_ENV_FILE="$tmp/no-env" RECS_FW_STATE="$tmp/no-fw-state" bash -c "source '$repo/deploy/lib.sh'; obtain_images HEAD" 2>&1)"; rc=$?
 [[ $rc -eq 0 && -z "$(calls)" ]] && ok "already present: neither fetch nor build" || bad "rc=$rc calls=$(calls)"
 
 run_obtain
@@ -333,26 +333,40 @@ echo "== build.sh under the host firewall"
 mkdir -p "$tmp/bin3"
 cat > "$tmp/bin3/docker" <<'EOF'
 #!/usr/bin/env bash
-# Records every call; no image exists except for build.sh's closing summary (inspect --format).
+# Records every call. The images exist only once $STUB_PRESENT exists, except for build.sh's
+# closing summary (inspect --format), which always succeeds.
 printf '%s\n' "$*" >> "$STUB_LOG"
-[[ "$1 $2" == "image inspect" && "$*" != *--format* ]] && exit 1
+[[ "$1 $2" == "image inspect" && "$*" != *--format* && ! -e "${STUB_PRESENT:-/nonexistent}" ]] && exit 1
 exit 0
 EOF
-chmod +x "$tmp/bin3/docker"
+# git: logged, then the real one (build.sh's cleanup trap removes its worktree again, so only
+# the log can tell whether one was made).
+printf '#!/usr/bin/env bash\nprintf "git %%s\\n" "$*" >> "$STUB_LOG"\nexec %q "$@"\n' "$(command -v git)" > "$tmp/bin3/git"
+chmod +x "$tmp/bin3/docker" "$tmp/bin3/git"
 run_build() {
   : > "$tmp/log"
-  out="$(env PATH="$tmp/bin3:$PATH" STUB_LOG="$tmp/log" RECS_ENV_FILE="$tmp/no-env" "$@" \
-    "$here/build.sh" "$full" 2>&1)"
+  out="$(env PATH="$tmp/bin3:$PATH" STUB_LOG="$tmp/log" RECS_ENV_FILE="$tmp/no-env" TMPDIR="$tmp" "$@" \
+    "$here/build.sh" "${build_args[@]}" 2>&1)"
   rc=$?
 }
-wt_before="$(git -C "$here" worktree list | wc -l)"
+build_args=("$full")
 run_build RECS_FW_STATE="$tmp/fw-state"
 [[ $rc -eq 1 ]] && ok "exit 1" || bad "exit $rc: $out"
 grep -q '^build ' "$tmp/log" && bad "ran docker build" || ok "no docker build"
-[[ "$(git -C "$here" worktree list | wc -l)" == "$wt_before" ]] && ok "no worktree made" || bad "a worktree was made"
+grep -q '^git .*worktree add' "$tmp/log" && bad "a worktree was made" || ok "no worktree made"
 grep -q 'host firewall' <<<"$out" && ok "names the host firewall" || bad "no reason: $out"
+touch "$tmp/present"
+run_build RECS_FW_STATE="$tmp/fw-state" STUB_PRESENT="$tmp/present"
+[[ $rc -eq 0 ]] && ok "images already there: exit 0 under the firewall" || bad "images there: exit $rc: $out"
+grep -q 'already exist' <<<"$out" && ok "images already there: says so" || bad "images there: $out"
+build_args=(--force "$full")
+run_build RECS_FW_STATE="$tmp/fw-state" STUB_PRESENT="$tmp/present"
+[[ $rc -eq 1 ]] && ok "--force under the firewall: exit 1" || bad "--force: exit $rc"
+grep -q '^build ' "$tmp/log" && bad "--force: ran docker build" || ok "--force: no docker build"
+rm -f "$tmp/present"; build_args=("$full")
 run_build RECS_FW_STATE="$tmp/no-fw-state"
 [[ $rc -eq 0 ]] && ok "no firewall: builds" || bad "no firewall: exit $rc: $out"
+grep -q '^git .*worktree add' "$tmp/log" && ok "no firewall: worktree made (the wrapper sees it)" || bad "no firewall: no worktree add logged"
 [[ "$(grep -c '^build ' "$tmp/log")" -eq 5 ]] && ok "no firewall: 5 docker builds" || bad "builds: $(grep -c '^build ' "$tmp/log")"
 
 if [[ $fails -gt 0 ]]; then
