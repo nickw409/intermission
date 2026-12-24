@@ -186,6 +186,31 @@ rel "$S"
 no_docker && ok "no docker call" || bad "docker: $(cat "$tmp/log.docker")"
 grep -q 'not on origin/main' <<<"$out" && ok "says why" || bad "out: $out"
 
+echo "== a running TAG off main: no rollback to its files, so refused"
+host
+sed -i "s/^TAG=.*/TAG=${S:0:7}/" "$tmp/env"
+rel "$B"
+[[ $rc -ne 0 && "$(head_)" == "$A" ]] && ok "refused" || bad "rc=$rc head=$(head_)"
+grep -q "${S:0:7} is not on origin/main" <<<"$out" && ok "says why" || bad "out: $out"
+
+echo "== with a SHA, release.sh fetches: a commit pushed after the clone deploys"
+host
+g -C "$tmp/seed" checkout -q main && echo "# compose C" > "$tmp/seed/deploy/compose.yaml" \
+  && g -C "$tmp/seed" commit -qam C && g -C "$tmp/seed" push -q "$tmp/origin.git" HEAD:main
+C="$(git -C "$tmp/seed" rev-parse HEAD)"
+rel "$C"
+[[ $rc -eq 0 && "$(head_)" == "$C" ]] && ok "fetched and deployed C" || bad "rc=$rc head=$(head_): $out"
+g -C "$tmp/seed" push -q -f "$tmp/origin.git" "$B:main"   # origin back to A, B for the cases below
+
+echo "== git hooks in the checkout never run"
+host
+mkdir -p "$tmp/hooks" && printf '#!/bin/sh\ntouch "%s/hook-ran"\n' "$tmp" > "$tmp/hooks/post-checkout" && chmod 755 "$tmp/hooks/post-checkout"
+git -C "$tmp/repo" config core.hooksPath "$tmp/hooks"
+rm -f "$tmp/hook-ran"
+rel "$B"
+[[ $rc -eq 0 && "$(head_)" == "$B" ]] && ok "deployed" || bad "rc=$rc: $out"
+[[ ! -e "$tmp/hook-ran" ]] && ok "post-checkout hook not run" || bad "hook ran"
+
 echo "== a running TAG that is not a commit here: refused, unless --no-rollback"
 host
 sed -i "s/^TAG=.*/TAG=1234abc/" "$tmp/env"

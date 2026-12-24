@@ -59,17 +59,18 @@ if [[ $# -eq 0 ]]; then
   set -- "$latest"
   image_args=(--verified-only)
 fi
+# With a SHA, fetch first, so a commit pushed since the last fetch is known and origin/main is
+# current for the checks below (no SHA: latest_green_main just fetched).
+if [[ ${#image_args[@]} -eq 0 ]] && checkout_managed; then
+  git_repo fetch --quiet origin || log "WARNING: git fetch failed; using the commits this checkout has"
+fi
 tag="$(short_sha "$1")"
 new_commit="$(git_repo rev-parse --verify --quiet --end-of-options "$1^{commit}")"
 
-# The checkout, before anything is fetched or built: the commit (and the one a rollback would go
-# back to) must be on origin/main, and nothing untracked may be in its way. With a SHA, fetch
-# first so origin/main is current (no SHA: latest_green_main just fetched).
+# The checkout, before any image is fetched or built: the commit (and the one a rollback would go
+# back to) must be on origin/main, and nothing untracked may be in its way.
 prev_commit=""
 if checkout_managed; then
-  if [[ $# -eq 1 && ${#image_args[@]} -eq 0 ]]; then
-    git_repo fetch --quiet origin || log "WARNING: git fetch failed; checking against the origin/main this checkout has"
-  fi
   require_checkout_ok "$new_commit"
   if [[ -n "$previous" && $rollback -eq 1 ]]; then
     prev_commit="$(commit_id "$previous")" \
