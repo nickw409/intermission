@@ -50,12 +50,15 @@ cat > "$tmp/seed/deploy/smoke.sh" <<'EOF'
 t="$(sed -n 's/^TAG=//p' "$RECS_ENV_FILE" | tail -n 1)"
 echo "smoke $t" >> "$STUB_LOG"
 [[ "$t" != "${STUB_SMOKE_FAIL:-none}" ]] && exit 0
-# STUB_SMASH: a failing release that also left a change in a tracked file.
+# STUB_SMASH: a failing release that also left a change in a tracked file. STUB_PLANT: one that
+# left an untracked file where A has one (as Docker does with a missing bind-mount source).
 [[ -z "${STUB_SMASH:-}" ]] || echo "# smashed" >> "$STUB_REPO/deploy/compose.yaml"
+[[ -z "${STUB_PLANT:-}" ]] || echo "planted" > "$STUB_REPO/deploy/only-in-a.yml"
 exit 1
 EOF
 printf 'deploy/history\ndeploy/ops.lock\ndeploy/local.secret\ndeploy/local.state\n*.cache\n' > "$tmp/seed/.gitignore"
 mkdir -p "$tmp/seed/deploy/dirfile" && echo a > "$tmp/seed/deploy/dirfile/a"   # B makes it a file
+echo "# only in A" > "$tmp/seed/deploy/only-in-a.yml"                           # B deletes it
 echo "# compose A" > "$tmp/seed/deploy/compose.yaml"
 chmod 755 "$tmp/seed/deploy/"*.sh
 g -C "$tmp/seed" add -A && g -C "$tmp/seed" commit -qm A
@@ -65,7 +68,7 @@ padded 224 > "$tmp/seed/deploy/release.sh"
 echo "# new in B" > "$tmp/seed/deploy/new-in-b.yml"   # files B adds (see "in the way")
 echo "# from B" > "$tmp/seed/deploy/local.secret"     # ignored: tracked by B only by force
 mkdir -p "$tmp/seed/deploy/local.state" && echo x > "$tmp/seed/deploy/local.state/x"   # under an ignored path
-git -C "$tmp/seed" rm -rq deploy/dirfile && echo "now a file" > "$tmp/seed/deploy/dirfile"
+git -C "$tmp/seed" rm -rq deploy/dirfile deploy/only-in-a.yml && echo "now a file" > "$tmp/seed/deploy/dirfile"
 g -C "$tmp/seed" add -A && g -C "$tmp/seed" add -f deploy/local.secret deploy/local.state/x && g -C "$tmp/seed" commit -qm B
 B="$(git -C "$tmp/seed" rev-parse HEAD)"
 g -C "$tmp/seed" push -q "$tmp/origin.git" HEAD:main
@@ -170,6 +173,20 @@ rel "$B" -- STUB_SMOKE_FAIL="$b" STUB_SMASH=1
 [[ $rc -ne 0 && "$(head_)" == "$A" && "$(tag_)" == "$a" ]] && ok "back at A" || bad "rc=$rc head=$(head_) TAG=$(tag_)"
 [[ -z "$(git -C "$tmp/repo" status --porcelain --untracked-files=no)" ]] && ok "tree is exactly A's" || bad "tree: $(git -C "$tmp/repo" status --porcelain)"
 grep -q "rolled back to $a" <<<"$out" && ok "rollback logged" || bad "out: $out"
+
+echo "== a failed release left an untracked file where A has one: the rollback does not overwrite it"
+host
+rel "$B" -- STUB_SMOKE_FAIL="$b" STUB_PLANT=1
+[[ $rc -ne 0 ]] && ok "exit non-zero" || bad "exit 0"
+[[ "$(cat "$tmp/repo/deploy/only-in-a.yml")" == planted ]] && ok "untracked file kept" || bad "overwritten by the rollback"
+grep -q 'ROLLBACK TO .* ALSO FAILED' <<<"$out" && ok "says the rollback failed" || bad "out: $out"
+grep -q 'deploy/only-in-a.yml' <<<"$out" && ok "names the file" || bad "out: $out"
+
+echo "== a replace ref for B in the checkout: B's own tree is checked out"
+host
+git -C "$tmp/repo" fetch -q origin side && git -C "$tmp/repo" replace "$B" "$S"
+rel "$B"
+[[ $rc -eq 0 ]] && grep -qx "up $b # compose B head=$b" "$tmp/log" && ok "compose saw B's file" || bad "rc=$rc log: $(cat "$tmp/log")"
 
 echo "== a checkout that fails halfway: B never starts, the rollback restores A's files"
 host
