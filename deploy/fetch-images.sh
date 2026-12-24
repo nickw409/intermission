@@ -58,12 +58,15 @@ docker_failed() {
   die "$2"
 }
 
-# The verify network: created once, and never trusted if it exists with another bridge or
-# driver (cosign would then be blocked by the firewall, or let out some other way).
-if net="$(docker network inspect --format '{{.Driver}} {{index .Options "com.docker.network.bridge.name"}}' \
+# The verify network: created once, and never trusted if it exists with another driver or
+# bridge (cosign would then be blocked by the firewall, or let out some other way), or with
+# traffic between its containers allowed.
+want_net="bridge $VERIFY_BRIDGE icc=false"
+if net="$(docker network inspect --format \
+    '{{.Driver}} {{index .Options "com.docker.network.bridge.name"}} icc={{index .Options "com.docker.network.bridge.enable_icc"}}' \
     "$VERIFY_NETWORK" 2>&1)"; then
-  [[ "$net" == "bridge $VERIFY_BRIDGE" ]] \
-    || die "network $VERIFY_NETWORK exists as '$net', not 'bridge $VERIFY_BRIDGE': remove it (docker network rm $VERIFY_NETWORK) and run again"
+  [[ "$net" == "$want_net" ]] \
+    || die "network $VERIFY_NETWORK exists as '$net', not '$want_net': remove it (docker network rm $VERIFY_NETWORK) and run again"
 elif grep -Eq 'not found|No such network' <<<"$net"; then
   log "creating network $VERIFY_NETWORK (bridge $VERIFY_BRIDGE)"
   out="$(docker network create --driver bridge \

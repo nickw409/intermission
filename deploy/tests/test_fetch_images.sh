@@ -32,8 +32,8 @@ reg="ghcr.io/nickw409"
 #   STUB_TWO_DIGESTS=<name>     its pull output has two Digest lines
 #   STUB_VERIFY_FAIL=<name>     cosign verify of that image fails (unsigned / tampered)
 #   STUB_TAG_FAIL=<name>        `docker tag ... intermission-<name>:...` fails
-#   STUB_NET="<driver> <bridge>"  `docker network inspect` finds the verify network, with that
-#                               driver and bridge name (unset: no such network)
+#   STUB_NET="<driver> <bridge> icc=<x>"  `docker network inspect` finds the verify network,
+#                               with that driver, bridge name and ICC option (unset: no such network)
 #   STUB_NET_CREATE_FAIL=1      `docker network create` fails
 #   STUB_NET_INSPECT_FAIL=1     `docker network inspect` fails, not because the network is missing
 mkdir -p "$tmp/bin"
@@ -149,11 +149,12 @@ for flag in "--network intermission-verify" "--dns 9.9.9.9" "--dns 149.112.112.1
   [[ "$(grep -cF -- "$flag" <<<"$verify_lines")" -eq 5 ]] && ok "cosign container: $flag" || bad "cosign container lacks $flag"
 done
 
-run_fetch STUB_NET="bridge $fw_bridge"
+run_fetch STUB_NET="bridge $fw_bridge icc=false"
 [[ $rc -eq 0 ]] && ok "existing network: exit 0" || bad "existing network: exit $rc: $out"
 grep -q '^network create ' "$tmp/log" && bad "re-created an existing network" || ok "existing network reused"
 
-for net in "bridge br-other" "bridge " "macvlan $fw_bridge"; do
+for net in "bridge br-other icc=false" "bridge  icc=false" "macvlan $fw_bridge icc=false" \
+    "bridge $fw_bridge icc=true" "bridge $fw_bridge icc=" "bridge $fw_bridge"; do
   run_fetch STUB_NET="$net"
   [[ $rc -eq 1 ]] && ok "network '$net': exit 1" || bad "network '$net': exit $rc"
   grep -q 'intermission-verify' <<<"$out" && ok "network '$net': named in the error" || bad "network '$net': message: $out"
