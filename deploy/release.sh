@@ -75,7 +75,7 @@ if checkout_managed; then
   if [[ -n "$previous" && $rollback -eq 1 ]]; then
     prev_commit="$(commit_id "$previous")" \
       || die "the running version $previous is not exactly one commit in this repository, so a failed release could not roll back to its files; nothing deployed (git fetch, or deploy/release.sh --no-rollback $1)"
-    require_checkout_ok "$prev_commit"
+    require_checkout_ok "$prev_commit" "a failed release could not roll back to its files; nothing deployed (deploy/release.sh --no-rollback $1 deploys without one)"
   fi
 fi
 

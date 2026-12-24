@@ -146,8 +146,32 @@ short_sha() {
 checkout_managed() { [[ "${RECS_RELEASE_CHECKOUT:-on}" != off ]]; }
 
 # git_repo ARGS...: git in the checkout, without hooks (a commit that adds one must not get it
-# run by the checkout that brings it in).
-git_repo() { git -c core.hooksPath=/dev/null -C "$REPO_DIR" "$@"; }
+# run by the checkout that brings it in) and without replace refs (a full id means that commit).
+git_repo() { GIT_NO_REPLACE_OBJECTS=1 git -c core.hooksPath=/dev/null -C "$REPO_DIR" "$@"; }
+
+# checkout_conflicts GIT DIR FROM TO: print the paths of work tree DIR that checking out commit TO
+# over commit FROM would replace or delete although FROM does not track them. git refuses to
+# overwrite an untracked file, but silently replaces or deletes an ignored one, and deploy/.env,
+# deploy/history and the data are ignored. GIT is the git command to use (a function such as
+# git_repo); FROM is HEAD, or the commit HEAD is at. Covers a file TO adds where one is already,
+# a file TO adds under a path that is an untracked file (git deletes it to make the directory),
+# and a tracked directory TO turns into a file while it holds untracked files.
+checkout_conflicts() {
+  local gitf="$1" dir="$2" from="$3" to="$4" p q
+  while IFS= read -r -d '' p; do
+    if [[ "$("$gitf" cat-file -t "$from:$p" 2>/dev/null)" == tree ]]; then
+      [[ -z "$("$gitf" ls-files --others -- "$p")" ]] || printf '%s\n' "$p/"
+      continue
+    fi
+    if [[ -e "$dir/$p" || -L "$dir/$p" ]]; then printf '%s\n' "$p"; continue; fi
+    q="$p"
+    while [[ "$q" == */* ]]; do
+      q="${q%/*}"
+      [[ -z "$("$gitf" cat-file -t "$from:$q" 2>/dev/null)" ]] || break   # tracked: git's to change
+      if [[ -L "$dir/$q" || ( -e "$dir/$q" && ! -d "$dir/$q" ) ]]; then printf '%s\n' "$q"; break; fi
+    done
+  done < <("$gitf" diff -z --name-only --no-renames --diff-filter=A "$from" "$to")
+}
 
 # require_clean_checkout: release.sh may move the checkout: this user owns it (git refuses
 # another user's repository) and no tracked file has local changes, staged or not (a checkout
@@ -164,20 +188,16 @@ require_clean_checkout() {
 $dirty"
 }
 
-# require_checkout_ok SHA: release.sh may check out commit SHA (a full id): it is on origin/main,
-# and no file it adds to the working tree is in the way. git refuses to overwrite an untracked
-# file, but silently replaces an ignored one, and deploy/.env, deploy/history and the data are
-# ignored: a commit that tracked one of them must never reach a host that has it.
+# require_checkout_ok SHA [HINT]: release.sh may check out commit SHA (a full id): it is on
+# origin/main, and nothing untracked is in its way (checkout_conflicts). HINT ends the message.
 require_checkout_ok() {
   checkout_managed || return 0
-  local sha="$1" p in_way=()
-  git_repo merge-base --is-ancestor "$sha" origin/main 2>/dev/null \
-    || die "${sha:0:7} is not on origin/main (git fetch?): release.sh checks out its compose and config files, so it deploys commits on main only; nothing deployed"
-  while IFS= read -r -d '' p; do
-    [[ -e "$REPO_DIR/$p" || -L "$REPO_DIR/$p" ]] && in_way+=("$p")
-  done < <(git_repo diff -z --name-only --no-renames --diff-filter=A HEAD "$sha")
-  (( ${#in_way[@]} == 0 )) \
-    || die "${sha:0:7} adds files that already exist untracked (or ignored) in the checkout, and checking it out would replace them: ${in_way[*]}; move them away first, nothing deployed"
+  local sha="$1" hint="${2:-nothing deployed}" in_way
+  git_repo merge-base --is-ancestor "$sha" refs/remotes/origin/main 2>/dev/null \
+    || die "${sha:0:7} is not on origin/main (git fetch?): release.sh checks out its compose and config files, so it deploys commits on main only; $hint"
+  in_way="$(checkout_conflicts git_repo "$REPO_DIR" HEAD "$sha" | paste -sd' ')"
+  [[ -z "$in_way" ]] \
+    || die "checking out ${sha:0:7} would replace or delete files the checkout does not track (untracked or ignored): $in_way; move them away first; $hint"
 }
 
 # checkout_commit SHA [--force]: put commit SHA's files (a full id) in the working tree, detached,
@@ -189,8 +209,13 @@ checkout_commit() {
   checkout_managed || return 0
   local sha="$1" force_opt=() head
   [[ "${2:-}" == --force ]] && force_opt=(--force)
+  local in_way
   head="$(git_repo rev-parse HEAD)" || return 1
   [[ "$head" != "$sha" || ${#force_opt[@]} -gt 0 ]] || return 0
+  # Again here, against the tree as it is now (a rollback leaves another commit's tree): --force
+  # overwrites untracked files too.
+  in_way="$(checkout_conflicts git_repo "$REPO_DIR" HEAD "$sha" | paste -sd' ')"
+  [[ -z "$in_way" ]] || { log "not checking out ${sha:0:7}: it would replace or delete untracked files: $in_way"; return 1; }
   (umask 022; git_repo -c advice.detachedHead=false checkout --quiet "${force_opt[@]}" --detach "$sha") \
     || { log "git checkout ${sha:0:7} failed (HEAD still at ${head:0:7})"; return 1; }
   log "checkout: ${head:0:7} -> ${sha:0:7} (the compose and config files of the deployed commit)"
@@ -261,7 +286,7 @@ if problems:
 latest_green_main() {
   local sha rc shas
   git_repo fetch --quiet origin || die "git fetch failed"
-  shas="$(git -C "$REPO_DIR" rev-list --first-parent --max-count=20 origin/main)" \
+  shas="$(git_repo rev-list --first-parent --max-count=20 refs/remotes/origin/main)" \
     || die "cannot list commits on origin/main"
   for sha in $shas; do
     rc=0

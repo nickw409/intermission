@@ -54,7 +54,8 @@ echo "smoke $t" >> "$STUB_LOG"
 [[ -z "${STUB_SMASH:-}" ]] || echo "# smashed" >> "$STUB_REPO/deploy/compose.yaml"
 exit 1
 EOF
-printf 'deploy/history\ndeploy/ops.lock\ndeploy/local.secret\n' > "$tmp/seed/.gitignore"
+printf 'deploy/history\ndeploy/ops.lock\ndeploy/local.secret\ndeploy/local.state\n*.cache\n' > "$tmp/seed/.gitignore"
+mkdir -p "$tmp/seed/deploy/dirfile" && echo a > "$tmp/seed/deploy/dirfile/a"   # B makes it a file
 echo "# compose A" > "$tmp/seed/deploy/compose.yaml"
 chmod 755 "$tmp/seed/deploy/"*.sh
 g -C "$tmp/seed" add -A && g -C "$tmp/seed" commit -qm A
@@ -63,13 +64,17 @@ echo "# compose B" > "$tmp/seed/deploy/compose.yaml"
 padded 224 > "$tmp/seed/deploy/release.sh"
 echo "# new in B" > "$tmp/seed/deploy/new-in-b.yml"   # files B adds (see "in the way")
 echo "# from B" > "$tmp/seed/deploy/local.secret"     # ignored: tracked by B only by force
-g -C "$tmp/seed" add -A && g -C "$tmp/seed" add -f deploy/local.secret && g -C "$tmp/seed" commit -qm B
+mkdir -p "$tmp/seed/deploy/local.state" && echo x > "$tmp/seed/deploy/local.state/x"   # under an ignored path
+git -C "$tmp/seed" rm -rq deploy/dirfile && echo "now a file" > "$tmp/seed/deploy/dirfile"
+g -C "$tmp/seed" add -A && g -C "$tmp/seed" add -f deploy/local.secret deploy/local.state/x && g -C "$tmp/seed" commit -qm B
 B="$(git -C "$tmp/seed" rev-parse HEAD)"
 g -C "$tmp/seed" push -q "$tmp/origin.git" HEAD:main
 # S: a commit on another branch of origin, never on main.
 g -C "$tmp/seed" checkout -q -b side && echo "# compose S" > "$tmp/seed/deploy/compose.yaml" \
   && g -C "$tmp/seed" commit -qam S && g -C "$tmp/seed" push -q "$tmp/origin.git" side
 S="$(git -C "$tmp/seed" rev-parse HEAD)"
+# A tag named like the remote branch, on S: release.sh must look at refs/remotes/origin/main.
+g -C "$tmp/seed" tag origin/main "$S" && g -C "$tmp/seed" push -q "$tmp/origin.git" refs/tags/origin/main
 a="${A:0:7}" b="${B:0:7}"
 
 # ---- stubs ---------------------------------------------------------------------------------
@@ -185,6 +190,7 @@ rel "$S"
 [[ $rc -ne 0 && "$(head_)" == "$A" && "$(tag_)" == "$a" ]] && ok "refused, nothing changed" || bad "rc=$rc head=$(head_) TAG=$(tag_)"
 no_docker && ok "no docker call" || bad "docker: $(cat "$tmp/log.docker")"
 grep -q 'not on origin/main' <<<"$out" && ok "says why" || bad "out: $out"
+git -C "$tmp/repo" rev-parse -q --verify refs/tags/origin/main >/dev/null && ok "fixture: the shadowing tag is in the clone" || bad "fixture: no origin/main tag"
 
 echo "== a running TAG off main: no rollback to its files, so refused"
 host
@@ -200,7 +206,7 @@ g -C "$tmp/seed" checkout -q main && echo "# compose C" > "$tmp/seed/deploy/comp
 C="$(git -C "$tmp/seed" rev-parse HEAD)"
 rel "$C"
 [[ $rc -eq 0 && "$(head_)" == "$C" ]] && ok "fetched and deployed C" || bad "rc=$rc head=$(head_): $out"
-g -C "$tmp/seed" push -q -f "$tmp/origin.git" "$B:main"   # origin back to A, B for the cases below
+g -C "$tmp/seed" push -q -f "$tmp/origin.git" "$B:main"   # origin's main back to B for the cases below
 
 echo "== git hooks in the checkout never run"
 host
@@ -283,16 +289,31 @@ rel "$B" -- RECS_RELEASE_CHECKOUT=off
 grep -q 'local edit' "$tmp/repo/deploy/compose.yaml" && ok "edit kept" || bad "edit lost"
 grep -q 'RECS_RELEASE_CHECKOUT=off' <<<"$out" && ok "warns" || bad "no warning: $out"
 
-echo "== a file B adds is already there, untracked or ignored: refused before anything runs"
-for f in new-in-b.yml local.secret; do
+echo "== in B's way, untracked or ignored: refused before anything runs"
+# new-in-b.yml / local.secret: a file B adds (local.secret ignored); local.state: an ignored file
+# where B adds a directory; dirfile/x.cache: an ignored file in a directory B makes a file.
+for f in new-in-b.yml local.secret local.state dirfile/x.cache; do
   host
   echo "# local, keep" > "$tmp/repo/deploy/$f"
   rel "$B"
   [[ $rc -ne 0 && "$(head_)" == "$A" && "$(tag_)" == "$a" ]] && ok "$f: refused, nothing changed" || bad "$f: rc=$rc head=$(head_) TAG=$(tag_)"
   no_docker && ok "$f: no docker call" || bad "$f: docker: $(cat "$tmp/log.docker")"
   [[ "$(cat "$tmp/repo/deploy/$f")" == "# local, keep" ]] && ok "$f: kept" || bad "$f: replaced"
-  grep -q "deploy/$f" <<<"$out" && ok "$f: named" || bad "$f: out: $out"
+  grep -q "deploy/${f%%/*}" <<<"$out" && ok "$f: named" || bad "$f: out: $out"
 done
+
+echo "== a tracked directory that B makes a file, with nothing untracked in it: allowed"
+host
+rel "$B"
+[[ $rc -eq 0 && -f "$tmp/repo/deploy/dirfile" ]] && ok "deploy/dirfile is a file" || bad "rc=$rc: $out"
+rel "$A"
+[[ $rc -eq 0 && -f "$tmp/repo/deploy/dirfile/a" ]] && ok "and back: a directory again" || bad "rc=$rc: $out"
+
+echo "== first deploy (placeholder TAG, no history): checked out, no rollback target needed"
+host
+sed -i "s/^TAG=.*/TAG=0000000/" "$tmp/env"
+rel "$B"
+[[ $rc -eq 0 && "$(head_)" == "$B" && "$(tag_)" == "$b" ]] && ok "deployed B" || bad "rc=$rc head=$(head_) TAG=$(tag_): $out"
 
 echo "== untracked files survive"
 host

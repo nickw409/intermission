@@ -201,12 +201,14 @@ fi
 head="$(git_ rev-parse HEAD)"
 if [[ "$head" == "$tag_commit" ]]; then
   done_ "checkout at the deployed version ($tag)"
-elif git_ merge-base --is-ancestor HEAD "$tag_commit" && git_ merge-base --is-ancestor "$tag_commit" origin/main; then
+elif git_ merge-base --is-ancestor HEAD "$tag_commit" && git_ merge-base --is-ancestor "$tag_commit" refs/remotes/origin/main; then
   # deploy/release.sh puts the checkout at the commit it deploys; a host deployed before it did
   # can be behind. Moved the same way (detached at TAG), as the checkout's owner.
   if [[ "$mode" == check ]]; then
     todo "the checkout (${head:0:7}) is behind the deployed version $tag: git checkout --detach $tag"
   else
+    in_way="$(checkout_conflicts git_ "$REPO_DIR" HEAD "$tag_commit" | paste -sd' ')"
+    [[ -z "$in_way" ]] || die "checking out $tag would replace or delete files the checkout does not track (untracked or ignored): $in_way; move them away first"
     ask "The checkout (${head:0:7}) is behind the deployed version $tag. Check out $tag (as $REPO_OWNER)?" \
       || die "stopped: the checkout must be at the deployed version"
     git_ -c advice.detachedHead=false checkout --quiet --detach "$tag_commit"
