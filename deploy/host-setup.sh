@@ -122,6 +122,7 @@ root_only() { [[ ! -L "$1" && "$(stat -c %u "$1")" == 0 ]] && (( (8#$(stat -c %a
 REPO_OWNER="$(stat -c %U "$REPO_DIR")"
 REPO_HOME="$(getent passwd "$REPO_OWNER" | cut -d: -f6)"
 git_() {
+  # shellcheck disable=SC2016 # expanded by the inner sh
   runuser -u "$REPO_OWNER" -- env HOME="${REPO_HOME:-/}" GIT_NO_REPLACE_OBJECTS=1 \
     sh -c 'umask 022; exec git -c core.hooksPath=/dev/null -C "$0" "$@"' "$REPO_DIR" "$@"
 }
@@ -139,6 +140,7 @@ fi
 # planted there cannot make root write anywhere.
 lock_take() {
   if [[ ! -e "$LOCK" && ! -L "$LOCK" ]]; then
+    # shellcheck disable=SC2016 # expanded by the inner sh
     runuser -u "$DEPLOY_USER" -- sh -c 'umask 077; : >> "$0"' "$LOCK" 2>/dev/null \
       || die "$DEPLOY_USER cannot create $LOCK (release.sh creates it on its first run): run deploy/release.sh first"
   fi
@@ -172,7 +174,7 @@ env_mode="$(stat -c %a "$ENV_FILE")"
 ENV_OWNER="$(stat -c %U "$ENV_FILE")"
 [[ "$ROOT_DATA_DIR" == /* ]] || die "give the data directory on the command line: sudo RECS_DATA_DIR=/path/to/data deploy/host-setup.sh (the one deploy/.env uses; root does not take it from that file)"
 DATA_ROOT="$(realpath -m -- "$ROOT_DATA_DIR")"
-env_data="$(unset RECS_DATA_DIR; data_dir)"
+env_data="$(RECS_DATA_DIR="" data_dir)"   # deploy/.env's value (data_dir prefers the environment)
 [[ "$(realpath -m -- "$env_data")" == "$DATA_ROOT" ]] \
   || die "RECS_DATA_DIR=$ROOT_DATA_DIR, but deploy/.env has compose mount $env_data: give the same directory"
 p="$DATA_ROOT"
@@ -227,6 +229,7 @@ env_value() {
 }
 # env_append KEY VALUE: the file's owner appends KEY=VALUE (the last assignment wins).
 env_append() {
+  # shellcheck disable=SC2016 # expanded by the inner sh
   runuser -u "$ENV_OWNER" -- sh -c '[ -z "$(tail -c 1 "$0")" ] || echo >> "$0"; printf "%s=%s\n" "$1" "$2" >> "$0"' \
     "$ENV_FILE" "$1" "$2"
 }
@@ -313,6 +316,7 @@ HC_RE='^https://hc-ping\.com/[A-Za-z0-9_-]+(/[A-Za-z0-9_-]+)?$'
 # the directory's setgid make it 0640 in group 10005); the value goes over stdin, never into a
 # process list. A file that does not end up with that mode is removed again.
 write_url() {
+  # shellcheck disable=SC2016 # expanded by the inner sh
   printf '%s\n' "$2" | runuser -u "$DEPLOY_USER" -- sh -c \
     'umask 027; rm -f "$0.tmp" && cat > "$0.tmp" && mv -f "$0.tmp" "$0"' "$alerting/$1"
   if [[ "$(stat -c '%U:%g %a' "$alerting/$1")" != "$DEPLOY_USER:10005 640" ]]; then
@@ -429,6 +433,7 @@ install_head() {
 preview() {
   local err
   err="$(mktemp)"
+  # shellcheck source=/dev/null # the settings file, checked root-only above
   if ! fw_ruleset="$( (set -a; . "$1"; set +a; bash "$fw_new/deploy_firewall.sh" print) 2>"$err")"; then
     fw_warnings="$(cat "$err")"; rm -f "$err"
     stop "firewall.sh refuses the settings in $1: $fw_warnings"
@@ -443,7 +448,7 @@ ask_dns() {
   note "Only Tailscale's DNS resolver was found; the firewall would cut the host's DNS. Give the real"
   note "one(s): usually the router's LAN address (the 'nameserver' lines of /etc/resolv.pre-tailscale-backup.conf)."
   read_line dns "Resolver address(es):"
-  valid_addrs "$dns" && [[ "$dns" != */* ]] || die "not a list of IP addresses: '$dns'; nothing written"
+  if ! valid_addrs "$dns" || [[ "$dns" == */* ]]; then die "not a list of IP addresses: '$dns'; nothing written"; fi
   [[ -z "$(tail -c 1 "$1")" ]] || echo >> "$1"
   printf 'RECS_FW_DNS="%s"\n' "$dns" >> "$1"
 }
@@ -468,6 +473,7 @@ if [[ -e "$FW_SETTINGS" || -L "$FW_SETTINGS" ]]; then
     settings_ok=1
     for kv in "RECS_FW_EGRESS_BRIDGE $DEFAULT_EGRESS ${egress:-$DEFAULT_EGRESS}" "RECS_FW_ALERT_BRIDGE $DEFAULT_ALERT ${alert:-$DEFAULT_ALERT}"; do
       read -r key def want <<<"$kv"
+      # shellcheck source=/dev/null # the settings file, checked root-only above
       got="$(set -a; . "$FW_SETTINGS"; set +a; printf '%s\n' "${!key:-}")"
       [[ "${got:-$def}" == "$want" ]] || stop "$FW_SETTINGS sets $key=${got:-$def} but deploy/.env uses $want: make them match"
     done
