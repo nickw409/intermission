@@ -191,8 +191,8 @@ echo "groups: [{name: x, rules: []}]" > /srv/seed/deploy/alerts/rules.yml
 # c2 also changes host-setup.sh, so the re-exec after the fast-forward is observable, and
 # firewall.sh, so installing HEAD's instead of the deployed commit's is too.
 echo "# c2" >> /srv/seed/deploy/firewall.sh
-echo "groups: []" > /srv/seed/deploy/alerts/added.yml   # a file c2 adds (see "in the way")
-g -C /srv/seed add deploy/alerts/added.yml
+echo "from c2" > /srv/seed/deploy/history   # c2 tracks an ignored file (see "in the way")
+g -C /srv/seed add -f deploy/history
 sed -i '/^source .*lib.sh"$/a echo REEXEC-MARKER >\&2' /srv/seed/deploy/host-setup.sh
 grep -q REEXEC-MARKER /srv/seed/deploy/host-setup.sh || { echo "fixture: marker not added" >&2; exit 1; }
 g -C /srv/seed commit -qam c2
@@ -553,13 +553,13 @@ echo "# hidden local change" >> "$REPO/deploy/firewall.sh"
 out="$(answers | setup 2>&1)" && ok "exit 0" || bad "exit non-zero: $out"
 cmp -s /usr/local/sbin/intermission-firewall <(rgit show HEAD:deploy/firewall.sh) && ok "installed the commit's" || bad "installed the working tree's"
 
-echo "== a file the deployed version adds is already there, untracked: stops, nothing moved"
+echo "== a file the deployed version adds is already there, ignored: stops, nothing moved"
 fresh_host
-runuser -u admin -- sh -c "echo keep > $REPO/deploy/alerts/added.yml"
+runuser -u admin -- sh -c "echo keep > $REPO/deploy/history"
 out="$( { printf 'y\n'; answers; } | setup 2>&1)" && bad "exit 0" || ok "exit non-zero"
 [[ "$(rgit rev-parse HEAD)" == "$OLD" ]] && ok "checkout not moved" || bad "checkout at $(rgit rev-parse HEAD)"
-[[ "$(cat "$REPO/deploy/alerts/added.yml")" == keep ]] && ok "file kept" || bad "file replaced"
-grep -q 'deploy/alerts/added.yml' <<<"$out" && ok "names it" || bad "out: $out"
+[[ "$(cat "$REPO/deploy/history")" == keep ]] && ok "file kept" || bad "file replaced"
+grep -q 'deploy/history' <<<"$out" && ok "names it" || bad "out: $out"
 
 echo "== a detached checkout behind the deployed version: checked out at it"
 fresh_host; rgit checkout -q --detach
