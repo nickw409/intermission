@@ -11,6 +11,7 @@ segment, so the host limits itself. Security audit item SA5-5.
 |---|---|---|
 | recs-api (the `egress` bridge) → internet | TCP 443 (TMDB) and DNS (port 53), public addresses only | everything else |
 | Alertmanager (the `alerts` bridge) → internet | TCP 443 (ntfy.sh, Healthchecks.io) and DNS (port 53), public addresses only | everything else |
+| cosign (the `br-intm-verify` bridge, while `deploy/fetch-images.sh` verifies a release's images) → internet | TCP 443 (ghcr.io, Sigstore) and DNS (port 53), public addresses only | everything else |
 | any other container (Caddy, Grafana, Prometheus, ...) → outside Docker | nothing | everything |
 | any container → LAN, tailnet | nothing, DNS included | everything |
 | any container → the host itself | replies only | every new connection (sshd, tailscaled, ...) |
@@ -25,7 +26,7 @@ those), plus every subnet in any of the host's routing tables that is not Docker
 a LAN with public IPv6 addresses, and Tailscale subnet routes), plus `RECS_FW_EXTRA_BLOCK`.
 
 recs-api and Alertmanager resolve names through public resolvers (Quad9; `dns:` in
-`deploy/compose.yaml`), so no container ever needs the LAN's DNS server or Tailscale MagicDNS.
+`deploy/compose.yaml`; cosign gets the same with `--dns` in `deploy/fetch-images.sh`), so no container ever needs the LAN's DNS server or Tailscale MagicDNS.
 
 Every drop is counted. All of them except multicast are logged to the kernel log (at most 6 lines
 a minute per kind; addresses and ports only). The rules sit in their own nftables table,
@@ -190,7 +191,10 @@ sudo journalctl -k | grep intermission-fw                         # what was dro
   first: `container_egress` drops to public addresses on port 443, from the alerts bridge's
   subnet (`docker network inspect intermission_alerts`), while the bridge is not named
   `br-intm-alerts` (`RECS_ALERT_BRIDGE` missing from `deploy/.env`, or the network not yet
-  recreated): that is Alertmanager failing to deliver alerts (`monitoring.md`).
+  recreated): that is Alertmanager failing to deliver alerts (`monitoring.md`). Likewise,
+  drops from `172.17.0.0/16` (Docker's default bridge) to port 53 or 443 during a release are a
+  `fetch-images.sh` from before cosign had its own network, or `build.sh`'s local fallback,
+  which cannot reach the internet from this host (`deploy.md`).
 - `lan_to_container`: something on the LAN or tailnet tried to reach a container directly.
 - `host_to_lan`: usually a new service on the host that wants the LAN; find out what before
   allowing it.

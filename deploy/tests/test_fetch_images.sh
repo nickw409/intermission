@@ -32,16 +32,29 @@ reg="ghcr.io/nickw409"
 #   STUB_TWO_DIGESTS=<name>     its pull output has two Digest lines
 #   STUB_VERIFY_FAIL=<name>     cosign verify of that image fails (unsigned / tampered)
 #   STUB_TAG_FAIL=<name>        `docker tag ... intermission-<name>:...` fails
+#   STUB_NET="<driver> <bridge>"  `docker network inspect` finds the verify network, with that
+#                               driver and bridge name (unset: no such network)
+#   STUB_NET_CREATE_FAIL=1      `docker network create` fails
 mkdir -p "$tmp/bin"
 cat > "$tmp/bin/docker" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$STUB_LOG"
 digest_of() { printf 'sha256:%s' "$(printf '%s' "$1" | sha256sum | cut -c1-64)"; }
 is() { [[ -n "${!1:-}" && "$2" == *"intermission-${!1}"[:@]* ]]; }
+denied() { echo "permission denied while trying to connect to the docker API at unix:///var/run/docker.sock" >&2; exit 1; }
 case "$1" in
+  network)
+    [[ -n "${STUB_PULL_DENIED:-}" ]] && denied
+    case "$2" in
+      inspect) [[ -n "${STUB_NET:-}" ]] || { echo "Error response from daemon: network ${*: -1} not found" >&2; exit 1; }
+        echo "$STUB_NET"; exit 0 ;;
+      create) [[ -n "${STUB_NET_CREATE_FAIL:-}" ]] && { echo "Error response from daemon: failed to create network" >&2; exit 1; }
+        echo "0123456789ab"; exit 0 ;;
+    esac
+    exit 1 ;;
   pull)
     ref="${*: -1}"; repo="${ref%:*}"; name="${repo##*/intermission-}"
-    [[ -n "${STUB_PULL_DENIED:-}" ]] && { echo "permission denied while trying to connect to the docker API at unix:///var/run/docker.sock" >&2; exit 1; }
+    [[ -n "${STUB_PULL_DENIED:-}" ]] && denied
     [[ -n "${STUB_PULL_REG_DENIED:-}" ]] && { echo "Error response from daemon: denied: requested access to the resource is denied" >&2; exit 1; }
     is STUB_PULL_FAIL "$ref" && { echo "Error response from daemon: manifest unknown"; exit 1; }
     echo "$name: Pulling from nickw409/intermission-$name"
@@ -113,6 +126,41 @@ grep -v 'cosign/cosign:v[0-9.]*@sha256:[0-9a-f]\{64\} verify ' <<<"$verify_lines
 for flag in --read-only "--cap-drop ALL" "--security-opt no-new-privileges:true"; do
   [[ "$(grep -cF -- "$flag" <<<"$verify_lines")" -eq 5 ]] && ok "cosign container: $flag" || bad "cosign container lacks $flag"
 done
+
+echo "== cosign runs on its own network, the one bridge the host firewall lets it out of"
+# The bridge name must be the one deploy/firewall.sh allows out (TCP 443 and DNS only).
+fw_bridge="$(sed -n 's/^VERIFY_BRIDGE=\([A-Za-z0-9_.-]*\)$/\1/p' "$here/firewall.sh")"
+[[ "$fw_bridge" == br-intm-verify ]] && ok "firewall.sh allows br-intm-verify" || bad "firewall.sh VERIFY_BRIDGE: '$fw_bridge'"
+run_fetch
+create="$(grep '^network create ' "$tmp/log")"
+[[ "$(grep -c . <<<"$create")" -eq 1 ]] && ok "the missing network is created once" || bad "network create: '$create'"
+for opt in "--driver bridge" "--opt com.docker.network.bridge.name=$fw_bridge" \
+    "--opt com.docker.network.bridge.enable_icc=false"; do
+  grep -qF -- "$opt" <<<"$create" && ok "network: $opt" || bad "network lacks $opt: $create"
+done
+[[ "${create##* }" == intermission-verify ]] && ok "named intermission-verify" || bad "network name: $create"
+first_create="$(grep -n '^network create ' "$tmp/log" | head -1 | cut -d: -f1)"
+first_run="$(grep -n '^run ' "$tmp/log" | head -1 | cut -d: -f1)"
+((first_create < first_run)) && ok "created before cosign runs" || bad "created at line $first_create, cosign at $first_run"
+verify_lines="$(grep '^run ' "$tmp/log")"
+for flag in "--network intermission-verify" "--dns 9.9.9.9" "--dns 149.112.112.112"; do
+  [[ "$(grep -cF -- "$flag" <<<"$verify_lines")" -eq 5 ]] && ok "cosign container: $flag" || bad "cosign container lacks $flag"
+done
+
+run_fetch STUB_NET="bridge $fw_bridge"
+[[ $rc -eq 0 ]] && ok "existing network: exit 0" || bad "existing network: exit $rc: $out"
+grep -q '^network create ' "$tmp/log" && bad "re-created an existing network" || ok "existing network reused"
+
+for net in "bridge br-other" "bridge " "macvlan $fw_bridge"; do
+  run_fetch STUB_NET="$net"
+  [[ $rc -eq 1 ]] && ok "network '$net': exit 1" || bad "network '$net': exit $rc"
+  grep -q 'intermission-verify' <<<"$out" && ok "network '$net': named in the error" || bad "network '$net': message: $out"
+  grep -q '^pull \|^run \|^network create ' "$tmp/log" && bad "network '$net': went on" || ok "network '$net': stopped before pulling"
+done
+
+run_fetch STUB_NET_CREATE_FAIL=1
+[[ $rc -eq 1 ]] && ok "network create fails: exit 1" || bad "network create fails: exit $rc"
+grep -q '^pull ' "$tmp/log" && bad "pulled without a network" || ok "nothing pulled"
 
 echo "== unsigned or tampered image: refused (exit 3), nothing tagged"
 for name in api model backup; do

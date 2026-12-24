@@ -25,7 +25,11 @@
 # Cosign runs from a pinned image, so the host needs only Docker.
 #
 # Network: ghcr.io (and its blob host), plus the Sigstore public-good instance for verification
-# (tuf-repo-cdn.sigstore.dev, rekor.sigstore.dev). See deploy/runbooks/deploy.md.
+# (tuf-repo-cdn.sigstore.dev, rekor.sigstore.dev). See deploy/runbooks/deploy.md. Docker pulls
+# from the host, but cosign runs in a container, and the host firewall (deploy/firewall.sh) lets
+# only named bridges out. So cosign runs on its own network, intermission-verify, whose bridge
+# is br-intm-verify (TCP 443 and DNS to public addresses only), with the same public resolvers
+# as recs-api (deploy/compose.yaml). This script creates the network the first time.
 # shellcheck source=lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
@@ -37,10 +41,38 @@ SIGNER_IDENTITY="https://github.com/nickw409/intermission/.github/workflows/rele
 SIGNER_ISSUER="https://token.actions.githubusercontent.com"
 # cosign v3.1.4, multi-arch index, pinned by digest.
 COSIGN_IMAGE="ghcr.io/sigstore/cosign/cosign:v3.1.4@sha256:0f06154836d2de34f887a5c273506d52ca43edaa1d9e53e6510fa78a48f69c2d"
+# cosign's network. The bridge name must match VERIFY_BRIDGE in deploy/firewall.sh.
+VERIFY_NETWORK="intermission-verify"
+VERIFY_BRIDGE="br-intm-verify"
 
 full="$(git -C "$REPO_DIR" rev-parse --verify --quiet --end-of-options "${1}^{commit}")" \
   || die "unknown commit '$1' (git fetch first?)"
 tag="${full:0:7}"
+
+# docker_failed OUTPUT WHAT: stop (exit 1) after a docker command that is not about the registry.
+docker_failed() {
+  printf '%s\n' "$1" | tail -n 2 >&2
+  if grep -q 'permission denied' <<<"$1"; then
+    die "cannot reach the Docker daemon (permission denied): run this as the deploy user, or another member of the docker group"
+  fi
+  die "$2"
+}
+
+# The verify network: created once, and never trusted if it exists with another bridge or
+# driver (cosign would then be blocked by the firewall, or let out some other way).
+if net="$(docker network inspect --format '{{.Driver}} {{index .Options "com.docker.network.bridge.name"}}' \
+    "$VERIFY_NETWORK" 2>&1)"; then
+  [[ "$net" == "bridge $VERIFY_BRIDGE" ]] \
+    || die "network $VERIFY_NETWORK exists as '$net', not 'bridge $VERIFY_BRIDGE': remove it (docker network rm $VERIFY_NETWORK) and run again"
+elif grep -Eq 'not found|No such network' <<<"$net"; then
+  log "creating network $VERIFY_NETWORK (bridge $VERIFY_BRIDGE)"
+  out="$(docker network create --driver bridge \
+      --opt "com.docker.network.bridge.name=$VERIFY_BRIDGE" \
+      --opt com.docker.network.bridge.enable_icc=false \
+      "$VERIFY_NETWORK" 2>&1)" || docker_failed "$out" "could not create network $VERIFY_NETWORK"
+else
+  docker_failed "$net" "could not inspect network $VERIFY_NETWORK"
+fi
 
 pulled=()
 cleanup_pulled() {
@@ -78,6 +110,7 @@ for name in "${IMAGES[@]}"; do
 
   log "verifying $digest_ref"
   if ! out="$(docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges:true \
+      --network "$VERIFY_NETWORK" --dns 9.9.9.9 --dns 149.112.112.112 \
       --tmpfs /tmp:size=32m --env HOME=/tmp "$COSIGN_IMAGE" verify \
       --certificate-identity "$SIGNER_IDENTITY" \
       --certificate-oidc-issuer "$SIGNER_ISSUER" \

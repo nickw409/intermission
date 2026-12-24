@@ -106,7 +106,8 @@ keyless signing. The packages are public, so the host needs **no GitHub credenti
 
 1. `docker pull`s each image (Docker picks the host's architecture from the index),
 2. reads the digest it actually pulled,
-3. verifies that digest with cosign (pinned image, run by Docker) against a fixed policy: a
+3. verifies that digest with cosign (pinned image, run by Docker on its own network,
+   `intermission-verify`, which the script creates the first time) against a fixed policy: a
    certificate from `https://token.actions.githubusercontent.com` for
    `https://github.com/nickw409/intermission/.github/workflows/release.yml@refs/heads/main`,
    trigger `push`, built from exactly `<sha>`, logged in Rekor,
@@ -125,7 +126,11 @@ After an ImageVerifyRefused alert:
 
 1. Run `deploy/fetch-images.sh <sha>` by hand; it prints cosign's error.
 2. If the error is a network failure reaching `tuf-repo-cdn.sigstore.dev` or `rekor.sigstore.dev`
-   (a Sigstore outage, not tampering), wait and re-run `release.sh <sha>`.
+   (a Sigstore outage, not tampering), wait and re-run `release.sh <sha>`. If it fails at once
+   with a DNS timeout instead, check that the host firewall lets cosign's bridge out:
+   `ip link show br-intm-verify` exists, and `sudo intermission-firewall status | grep
+   br-intm-verify` lists it (an older `intermission-firewall` does not: re-run
+   `deploy/host-setup.sh`, `firewall.md`).
 3. Otherwise treat it as a possible compromise of the registry or of CI. Do not deploy that
    commit, do not build it locally to "get around" the check, and look at the `release` run for
    that commit (its job summary lists the index digests it signed) against what GHCR serves.
@@ -136,9 +141,13 @@ re-verification: only the docker group, which is root-equivalent, can load them.
 
 Outbound connections for this: `ghcr.io` and its blob host `pkg-containers.githubusercontent.com`,
 `tuf-repo-cdn.sigstore.dev` (Sigstore trust root) and `rekor.sigstore.dev` (transparency log).
-They belong on the host's outbound allowlist (#98). The `build.sh` fallback needs more: Docker
-Hub and `gcr.io` for the base images, `snapshot.ubuntu.com` and the npm and Go module proxies.
-Under a strict allowlist the fallback cannot run, and every release needs a published image set.
+They belong on the host's outbound allowlist (#98). Docker pulls from the host itself; cosign
+runs in a container on the `intermission-verify` network, whose bridge `br-intm-verify` the host
+firewall lets out on TCP 443 and DNS to public addresses only (`firewall.md`), resolving through
+Quad9 like recs-api. The `build.sh` fallback needs more: Docker Hub and `gcr.io` for the base
+images, `snapshot.ubuntu.com` and the npm and Go module proxies. Its build containers run on
+Docker's default bridge, which the host firewall does not let out, so on the production host the
+fallback cannot run, and every release needs a published image set.
 
 Not every `main` commit is guaranteed an image set: a publish can fail (the `release` run is
 red), and commits older than the publish jobs have none. Those fall back to `build.sh`.
