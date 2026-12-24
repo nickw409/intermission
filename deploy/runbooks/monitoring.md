@@ -46,6 +46,16 @@ Commands below are for the production host: run them from the repo (`cd
 
 ### Set it up (once)
 
+**The quick way:** after `deploy/release.sh`, run
+`sudo RECS_DATA_DIR=/srv/intermission/data deploy/host-setup.sh` from the checkout (the data
+directory deploy/.env uses)
+(`cd /srv/intermission/repo`). It does steps 3 to 6 below, the firewall install (`firewall.md`)
+and the first checks of step 7, and asks for what only you have: the Healthchecks.io ping URL
+(read hidden), the house's public IP, and a yes before each change. It offers a new ntfy topic
+for step 1. Do step 2 first or while it waits. Re-running it is safe: a finished host is left
+as it is, and the same command with `--check` reports what is done and changes nothing.
+The steps below are what it does, for reference and for fixing a step by hand.
+
 1. **ntfy.** Install the ntfy app on your phone (no account). Make a topic name nobody can
    guess, and subscribe to it in the app (server `ntfy.sh`):
    ```bash
