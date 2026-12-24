@@ -55,6 +55,9 @@ echo "$sha" >> "$STUB_LOG"
 cat "$STUB_DIR/$sha.json"
 EOF
 printf '#!/usr/bin/env bash\nexit 1\n' > "$tmp/bin/docker"
+# No host firewall timer here, whatever the machine running the tests has (lib.sh asks before a build).
+printf '#!/usr/bin/env bash\nexit 3\n' > "$tmp/bin/systemctl"
+chmod +x "$tmp/bin/systemctl"
 printf '#!/usr/bin/env bash\necho "fetch $1" >> "$STUB_LOG"\nexit "${STUB_FETCH_RC:-0}"\n' > "$tmp/repo/deploy/fetch-images.sh"
 printf '#!/usr/bin/env bash\necho "build $1" >> "$STUB_LOG"\nexit 0\n' > "$tmp/repo/deploy/build.sh"
 chmod +x "$tmp/bin/curl" "$tmp/bin/docker" "$tmp/repo/deploy/fetch-images.sh" "$tmp/repo/deploy/build.sh"
@@ -179,7 +182,7 @@ rel() {
   : > "$tmp/log"
   out="$(env PATH="$tmp/bin:$PATH" STUB_LOG="$tmp/log" STUB_DIR="$tmp/stub" RECS_ENV_FILE="$tmp/env" \
     RECS_LOCK_FILE="$tmp/ops.lock" RECS_DATA_DIR="$tmp/data" RECS_HISTORY_FILE="$tmp/history" \
-    "${envs[@]}" "$tmp/repo/deploy/release.sh" "${args[@]}" 2>&1)"
+    RECS_FW_STATE="$tmp/no-fw-state" "${envs[@]}" "$tmp/repo/deploy/release.sh" "${args[@]}" 2>&1)"
   rc=$?
 }
 called() { grep -c "^$1 " "$tmp/log" || true; }

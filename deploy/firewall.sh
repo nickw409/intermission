@@ -50,8 +50,9 @@
 #   RECS_FW_RESOLV_CONF      resolv.conf files to read (default: see RESOLV_FILES below)
 #   RECS_FW_TAILSCALE_PORT   tailscaled's UDP port (default 41641)
 #   RECS_FW_STATE            where the last applied ruleset is kept (default
-#                            /run/intermission-firewall.nft; deploy/lib.sh looks there to
-#                            refuse local builds while this firewall is loaded, so keep it)
+#                            /run/intermission-firewall.nft). For tests only: deploy/lib.sh
+#                            looks at the default path to refuse local builds while this
+#                            firewall is loaded, and does not read this file's settings.
 set -Eeuo pipefail
 
 TABLE=intermission_fw

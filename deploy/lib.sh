@@ -331,16 +331,24 @@ moves_forward() {
   return 1
 }
 
-# require_build_network TAG: die when the host firewall (deploy/firewall.sh) is loaded. It lets no
-# build step out (apt, npm, Go modules, CMake fetches all run on Docker's default bridge), so a
-# local build would only fail half an hour in. `firewall.sh apply` leaves its state file in /run,
-# and `remove` deletes it (#183).
+# require_build_network TAG: die when the host firewall (deploy/firewall.sh) is loaded, or its
+# timer is active and would load it again within 15 minutes. It lets no build step out (apt, npm,
+# Go modules, CMake fetches all run on Docker's default bridge), so a local build would only fail
+# part-way (#183). `firewall.sh apply` leaves its state file in /run (the default path: the
+# deploy user cannot read root's settings), and `remove` deletes it.
 require_build_network() {
-  local state="${RECS_FW_STATE:-/run/intermission-firewall.nft}"
-  [[ -e "$state" ]] || return 0
-  die "images for $1 cannot be built on this host: the host firewall is loaded ($state) and gives build steps no way out." \
-    "Publish them instead: re-run the release workflow for this commit on GitHub, then run this again" \
-    "(deploy/runbooks/deploy.md, \"Local builds under the host firewall\")"
+  local state="${RECS_FW_STATE:-/run/intermission-firewall.nft}" why
+  if [[ -e "$state" ]]; then
+    why="the host firewall is loaded ($state) and gives build steps no way out"
+  elif command -v systemctl >/dev/null && systemctl is-active --quiet intermission-firewall.timer; then
+    why="the host firewall's timer is active and would load the firewall again part-way through the build"
+  else
+    return 0
+  fi
+  die "images for $1 cannot be built on this host: $why." \
+    "If they are published and the registry was only unreachable, run deploy/release.sh <sha> again;" \
+    "otherwise publish them by re-running the release workflow for this commit on GitHub, then run" \
+    "deploy/release.sh <sha> (deploy/runbooks/deploy.md, \"Local builds under the host firewall\")"
 }
 
 # obtain_images COMMIT [--verified-only]: make intermission-*:<sha7> present. Order: already

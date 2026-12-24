@@ -273,7 +273,9 @@ done
 # docker stub for images_present: the images exist once $STUB_PRESENT exists.
 mkdir -p "$tmp/bin2"
 printf '#!/usr/bin/env bash\n[[ -e "$STUB_PRESENT" ]]\n' > "$tmp/bin2/docker"
-chmod +x "$tmp/bin2/docker"
+# systemctl stub: the firewall timer is active only with STUB_FW_TIMER set (is-active's exit 3).
+printf '#!/usr/bin/env bash\necho "systemctl $*" >> "$STUB_LOG"\n[[ -n "${STUB_FW_TIMER:-}" ]] || exit 3\n' > "$tmp/bin2/systemctl"
+chmod +x "$tmp/bin2/docker" "$tmp/bin2/systemctl"
 status_file="$tmp/data/ops/textfile/intermission_job_image_verify.prom"
 run_obtain() {
   : > "$tmp/log"; rm -f "$tmp/present" "$status_file"
@@ -296,7 +298,7 @@ grep -q 'intermission_job_last_status{task="image_verify"} 0' "$status_file" 2>/
   && ok "image_verify status cleared" || bad "image_verify status not 0"
 
 run_obtain STUB_fetch_images_RC=2
-[[ $rc -eq 0 && "$(calls)" == "fetch-images build " ]] && ok "not available: fell back to build" || bad "rc=$rc calls=$(calls)"
+[[ $rc -eq 0 && "$(calls)" == "fetch-images systemctl is-active --quiet intermission-firewall.timer build " ]] && ok "not available: fell back to build" || bad "rc=$rc calls=$(calls)"
 grep -q "images for $rtag: not available from the registry; building locally" <<<"$out" && ok "fallback logged" || bad "not logged: $out"
 
 run_obtain STUB_fetch_images_RC=3
@@ -319,13 +321,24 @@ run_obtain STUB_fetch_images_RC=2 RECS_FW_STATE="$tmp/fw-state"
 [[ "$(calls)" == "fetch-images " ]] && ok "build.sh never run" || bad "calls=$(calls)"
 grep -q 'host firewall' <<<"$out" && ok "names the host firewall" || bad "no reason: $out"
 grep -q 'release workflow' <<<"$out" && ok "says to publish the images" || bad "no way forward: $out"
+grep -q 'run deploy/release.sh <sha> again' <<<"$out" && ok "says a registry blip only needs a retry" || bad "no retry hint: $out"
 grep -q 'building locally' <<<"$out" && bad "claims to build locally: $out" || ok "does not claim a build"
 run_obtain RECS_FW_STATE="$tmp/fw-state"
 [[ $rc -eq 0 && "$(calls)" == "fetch-images " ]] && ok "verified images still deploy under the firewall" || bad "rc=$rc calls=$(calls)"
+grep -q 'release.sh <sha> again' <<<"$out" && bad "a deploy that worked printed the refusal" || ok "no refusal on a verified deploy"
+
+# Removed by hand but its timer still running: it would be back within 15 minutes, mid-build.
+run_obtain STUB_fetch_images_RC=2 STUB_FW_TIMER=1
+[[ $rc -eq 1 && "$(calls)" == "fetch-images systemctl is-active --quiet intermission-firewall.timer " ]] \
+  && ok "timer active: no build" || bad "timer active: rc=$rc calls=$(calls)"
+grep -q "timer is active" <<<"$out" && ok "timer active: says why" || bad "timer active: $out"
+run_obtain STUB_fetch_images_RC=2
+grep -q '^systemctl is-active --quiet intermission-firewall.timer$' "$tmp/log" && ok "asks about the timer" || bad "timer never checked"
+[[ $rc -eq 0 ]] && grep -q '^build$' "$tmp/log" && ok "no firewall, no timer: builds" || bad "no firewall: rc=$rc calls=$(calls)"
 
 # Both must look for the state file where firewall.sh writes it by default.
 fw_state="$(sed -n 's/^STATE="\${RECS_FW_STATE:-\(.*\)}"$/\1/p' "$here/firewall.sh")"
-lib_state="$(sed -n 's/^  local state="\${RECS_FW_STATE:-\(.*\)}"$/\1/p' "$here/lib.sh")"
+lib_state="$(sed -n 's/^  local state="\${RECS_FW_STATE:-\([^}]*\)}".*$/\1/p' "$here/lib.sh")"
 [[ -n "$fw_state" && "$fw_state" == "$lib_state" ]] && ok "lib.sh looks where firewall.sh writes ($fw_state)" \
   || bad "state file: firewall.sh '$fw_state', lib.sh '$lib_state'"
 
@@ -342,6 +355,7 @@ EOF
 # git: logged, then the real one (build.sh's cleanup trap removes its worktree again, so only
 # the log can tell whether one was made).
 printf '#!/usr/bin/env bash\nprintf "git %%s\\n" "$*" >> "$STUB_LOG"\nexec %q "$@"\n' "$(command -v git)" > "$tmp/bin3/git"
+cp "$tmp/bin2/systemctl" "$tmp/bin3/systemctl"
 chmod +x "$tmp/bin3/docker" "$tmp/bin3/git"
 run_build() {
   : > "$tmp/log"

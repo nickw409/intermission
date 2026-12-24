@@ -53,7 +53,8 @@ or a `docker load`) are used as they are, without re-verification: only the dock
 root-equivalent, can load them.
 
 With a SHA it does no CI check (make sure CI is green for it), and the local-build fallback
-applies when nothing is published.
+applies when nothing is published (not while the host firewall is loaded: "Local builds under the
+host firewall").
 
 `release.sh`:
 
@@ -151,14 +152,20 @@ proxies. Its build steps run on Docker's default bridge, which the host firewall
 
 While the host firewall is loaded (`firewall.md`), `build.sh`, and `release.sh`'s fallback to it,
 stop at once with "cannot be built on this host" instead of failing half an hour into a build
-(#183). They tell by the state file `intermission-firewall apply` leaves in `/run`. So on the
+(#183). They tell by the state file `intermission-firewall apply` leaves in `/run`, and also stop
+while the firewall's timer is active (it would load the firewall again mid-build). So on the
 production host every release needs a published image set:
 
+0. If the set is published and the registry was only unreachable, run `release.sh <sha>` again.
 1. Publish it: open the `release` workflow run for that commit on GitHub (Actions → release,
    push to `main`) and re-run its failed jobs, or `gh run rerun <run-id> --failed` from a machine
-   with GitHub credentials (the Pi has none). Then run `release.sh <sha>` again.
-2. Only if it cannot be published (a commit older than the publish jobs, say), build it with the
-   firewall lifted for the build. While it is lifted, no container is kept off the LAN, the
+   with GitHub credentials (the Pi has none). Then run `release.sh <sha>` again. GitHub re-runs
+   only runs less than 30 days old, and re-running the failed jobs of a green run does nothing.
+2. Only if it cannot be published, build it locally. That covers a commit older
+   than the publish jobs, a run more than 30 days old, a green run whose packages were since
+   pruned, and a commit that reached `main` only inside a promotion (a `dev` commit, never pushed
+   to `main` itself, so it has no `release` run). Lift the firewall for the build. While it is
+   lifted, no container is kept off the LAN, the
    live recs-api included, and no alert notices, so keep it short. Stop the timer too: it
    re-applies the rules every 15 minutes, which would cut a long build off part-way. The first
    line arms a restore that runs by itself in 3 hours, in case the build fails or the session
@@ -176,15 +183,17 @@ production host every release needs a published image set:
    deploy/release.sh <sha>
    ```
 
-   `release.sh` finds the images loaded and deploys them.
+   `build.sh`, like `release.sh`, re-runs itself as the deploy user from an admin shell (sudo
+   asks for the password). `release.sh` then finds the images loaded and deploys them.
 
 Not every `main` commit is guaranteed an image set: a publish can fail (the `release` run is
-red), and commits older than the publish jobs have none. Those fall back to `build.sh`.
+red), and commits older than the publish jobs have none. Those fall back to `build.sh` (on the
+production host: "Local builds under the host firewall").
 
 **First publish (owner, once):** after the first green push to `main` with the publish jobs, set
 each of the five `intermission-*` packages to public (GitHub → profile → Packages → package →
 Package settings → Change visibility). Until then `fetch-images.sh` fails and every release
-builds locally.
+builds locally (or, under the host firewall, stops).
 
 **Rolling back to an image older than the registry switch** (commits before the publish jobs
 existed, or more than the packages keep): nothing is published for them, so `release.sh <sha>`
@@ -296,7 +305,8 @@ artifact that has the file. Production has no such artifact yet, but check `data
 The MF model file went to format 2 with the min_support ranking floor (it now stores each
 movie's training rating count). recs-model refuses a format 1 `mf/item_factors.bin` ("format 1
 has no per-item rating counts (min_support); retrain"), which again rejects the whole artifact.
-Order for that release: `deploy/build.sh <sha>`, then a new artifact from the new image (the
+Order for that release: `deploy/build.sh <sha>` (under the host firewall,
+`deploy/fetch-images.sh <sha>` instead), then a new artifact from the new image (the
 running recs-model keeps serving the artifact it already loaded):
 
 ```bash
@@ -337,7 +347,8 @@ at an older artifact (keep the previous artifact until the new one has been live
    (`https://intermission.<tailnet-name>.ts.net`), `SMOKE_PASSWORD` (long, random),
    `GRAFANA_ADMIN_PASSWORD`. The TMDB key is added by the owner (`rotate-tmdb-key.md`).
 5. Get MovieLens into `data/raw/` (`tools/download_movielens.sh ml-32m`), build the images
-   (`deploy/build.sh <sha>`), set `TAG=<sha>` in `deploy/.env` (only so the `compose run train`
+   (`deploy/build.sh <sha>`; once the host firewall is loaded, `deploy/fetch-images.sh <sha>`
+   instead), set `TAG=<sha>` in `deploy/.env` (only so the `compose run train`
    commands below use those images: `release.sh` needs no hand-set TAG, and treats the
    `.env.example` placeholder `TAG=0000000` as "nothing deployed yet"), then build the first artifact:
 
