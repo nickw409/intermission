@@ -61,6 +61,8 @@ jobs:
         run: deploy/tests/test_init_data.sh
       - name: nightly.sh steps (retrain local / off)
         run: deploy/tests/test_nightly.sh
+      - name: host-setup.sh (firewall and alert setup, as root in a container, stubbed host)
+        run: deploy/tests/test_host_setup.sh
       # As root in Debian bookworm, the production host's nftables (1.0.6) and iproute2; root
       # also runs the cases that need a second uid. --privileged: the test builds network
       # namespaces; it never touches the runner's own firewall.
