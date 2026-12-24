@@ -35,6 +35,7 @@ reg="ghcr.io/nickw409"
 #   STUB_NET="<driver> <bridge>"  `docker network inspect` finds the verify network, with that
 #                               driver and bridge name (unset: no such network)
 #   STUB_NET_CREATE_FAIL=1      `docker network create` fails
+#   STUB_NET_INSPECT_FAIL=1     `docker network inspect` fails, not because the network is missing
 mkdir -p "$tmp/bin"
 cat > "$tmp/bin/docker" <<'EOF'
 #!/usr/bin/env bash
@@ -46,7 +47,8 @@ case "$1" in
   network)
     [[ -n "${STUB_PULL_DENIED:-}" ]] && denied
     case "$2" in
-      inspect) [[ -n "${STUB_NET:-}" ]] || { echo "Error response from daemon: network ${*: -1} not found" >&2; exit 1; }
+      inspect) [[ -n "${STUB_NET_INSPECT_FAIL:-}" ]] && { echo "Error response from daemon: context deadline exceeded" >&2; exit 1; }
+        [[ -n "${STUB_NET:-}" ]] || { echo "Error response from daemon: network ${*: -1} not found" >&2; exit 1; }
         echo "$STUB_NET"; exit 0 ;;
       create) [[ -n "${STUB_NET_CREATE_FAIL:-}" ]] && { echo "Error response from daemon: failed to create network" >&2; exit 1; }
         echo "0123456789ab"; exit 0 ;;
@@ -157,6 +159,10 @@ for net in "bridge br-other" "bridge " "macvlan $fw_bridge"; do
   grep -q 'intermission-verify' <<<"$out" && ok "network '$net': named in the error" || bad "network '$net': message: $out"
   grep -q '^pull \|^run \|^network create ' "$tmp/log" && bad "network '$net': went on" || ok "network '$net': stopped before pulling"
 done
+
+run_fetch STUB_NET_INSPECT_FAIL=1
+[[ $rc -eq 1 ]] && ok "network inspect fails: exit 1" || bad "network inspect fails: exit $rc"
+grep -q '^pull \|^network create ' "$tmp/log" && bad "went on after a failed inspect" || ok "stopped after a failed inspect"
 
 run_fetch STUB_NET_CREATE_FAIL=1
 [[ $rc -eq 1 ]] && ok "network create fails: exit 1" || bad "network create fails: exit $rc"
