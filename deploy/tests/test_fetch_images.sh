@@ -323,6 +323,12 @@ grep -q 'building locally' <<<"$out" && bad "claims to build locally: $out" || o
 run_obtain RECS_FW_STATE="$tmp/fw-state"
 [[ $rc -eq 0 && "$(calls)" == "fetch-images " ]] && ok "verified images still deploy under the firewall" || bad "rc=$rc calls=$(calls)"
 
+# Both must look for the state file where firewall.sh writes it by default.
+fw_state="$(sed -n 's/^STATE="\${RECS_FW_STATE:-\(.*\)}"$/\1/p' "$here/firewall.sh")"
+lib_state="$(sed -n 's/^  local state="\${RECS_FW_STATE:-\(.*\)}"$/\1/p' "$here/lib.sh")"
+[[ -n "$fw_state" && "$fw_state" == "$lib_state" ]] && ok "lib.sh looks where firewall.sh writes ($fw_state)" \
+  || bad "state file: firewall.sh '$fw_state', lib.sh '$lib_state'"
+
 echo "== build.sh under the host firewall"
 mkdir -p "$tmp/bin3"
 cat > "$tmp/bin3/docker" <<'EOF'
