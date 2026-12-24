@@ -137,6 +137,42 @@ short_sha() {
   printf '%s\n' "${sha:0:7}"
 }
 
+# The checkout's files are part of a release: compose.yaml, the Caddyfile, the alert rules and the
+# monitoring config are read from the working tree, so release.sh puts the deployed commit's
+# files in place with every deploy and rollback (detached HEAD at that commit). Only the deploy
+# drill turns this off (RECS_RELEASE_CHECKOUT=off): it runs from a developer's checkout.
+checkout_managed() { [[ "${RECS_RELEASE_CHECKOUT:-on}" != off ]]; }
+
+# require_clean_checkout: release.sh may move the checkout: this user owns it (git refuses
+# another user's repository) and no tracked file has local changes (a checkout would lose them,
+# or refuse halfway through a deploy). Untracked files (deploy/.env, history) are never touched.
+require_clean_checkout() {
+  checkout_managed || return 0
+  local owner me dirty
+  owner="$(stat -c %U "$REPO_DIR")" me="$(id -un)"
+  [[ "$owner" == "$me" ]] \
+    || die "the checkout $REPO_DIR belongs to $owner, but release.sh runs as $me and moves it to the commit it deploys: sudo chown -R $me: $REPO_DIR"
+  dirty="$(git -C "$REPO_DIR" status --porcelain --untracked-files=no)" || die "git status failed in $REPO_DIR"
+  [[ -z "$dirty" ]] \
+    || die "the checkout has local changes to tracked files, and release.sh replaces them with the deployed commit's; commit or discard them (git status), nothing deployed:
+$dirty"
+}
+
+# checkout_commit REF: put commit REF's files in the working tree (detached HEAD), with a 022
+# umask: lib.sh's 077 would leave the config the containers mount unreadable to them. Nothing to
+# do when HEAD is already there. Returns non-zero on failure (it runs inside deploy's `if`).
+checkout_commit() {
+  checkout_managed || return 0
+  local sha head
+  sha="$(git -C "$REPO_DIR" rev-parse --verify --quiet --end-of-options "$1^{commit}")" \
+    || { log "unknown commit $1: cannot check it out"; return 1; }
+  head="$(git -C "$REPO_DIR" rev-parse HEAD)" || return 1
+  [[ "$head" != "$sha" ]] || return 0
+  (umask 022; git -C "$REPO_DIR" -c advice.detachedHead=false checkout --quiet --detach "$sha") \
+    || { log "git checkout ${sha:0:7} failed (the checkout is still at ${head:0:7})"; return 1; }
+  log "checkout: ${head:0:7} -> ${sha:0:7} (the compose and config files of the deployed commit)"
+}
+
 images_present() {
   local tag="$1" name
   for name in "${IMAGES[@]}"; do

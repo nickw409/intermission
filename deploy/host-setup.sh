@@ -17,8 +17,8 @@
 # Safe to re-run: every step looks at the host first and leaves alone what is already right, so a
 # second run asks nothing. The steps, in this order:
 #   1. The checkout has no local changes and is at the deployed version (TAG in deploy/.env, which
-#      deploy/release.sh set): if it is behind, it offers a fast-forward to exactly that commit,
-#      run as the checkout's owner, and then runs the updated copy of itself. So the firewall and
+#      deploy/release.sh set; release.sh also checks that commit out): if it is behind, it offers
+#      to check out exactly that commit (detached), run as the checkout's owner, and then runs the updated copy of itself. So the firewall and
 #      compose files it uses are the ones that were deployed. The data directory is checked
 #      (above). TAG must have recs-api's /metrics,
 #      or SiteDown would page on the first push.
@@ -201,21 +201,22 @@ fi
 head="$(git_ rev-parse HEAD)"
 if [[ "$head" == "$tag_commit" ]]; then
   done_ "checkout at the deployed version ($tag)"
-elif git_ merge-base --is-ancestor HEAD "$tag_commit" && [[ "$(git_ symbolic-ref --short -q HEAD || true)" == main ]] \
-     && git_ merge-base --is-ancestor "$tag_commit" origin/main; then
+elif git_ merge-base --is-ancestor HEAD "$tag_commit" && git_ merge-base --is-ancestor "$tag_commit" origin/main; then
+  # deploy/release.sh puts the checkout at the commit it deploys; a host deployed before it did
+  # can be behind. Moved the same way (detached at TAG), as the checkout's owner.
   if [[ "$mode" == check ]]; then
-    todo "the checkout (${head:0:7}) is behind the deployed version $tag: git merge --ff-only $tag"
+    todo "the checkout (${head:0:7}) is behind the deployed version $tag: git checkout --detach $tag"
   else
-    ask "The checkout (${head:0:7}) is behind the deployed version $tag. Fast-forward it to $tag (as $REPO_OWNER)?" \
+    ask "The checkout (${head:0:7}) is behind the deployed version $tag. Check out $tag (as $REPO_OWNER)?" \
       || die "stopped: the checkout must be at the deployed version"
-    git_ merge --quiet --ff-only "$tag_commit"
+    git_ -c advice.detachedHead=false checkout --quiet --detach "$tag_commit"
     note "updated; running the updated host-setup.sh"
     exec "$DEPLOY_DIR/host-setup.sh" "$@"
   fi
 elif git_ merge-base --is-ancestor "$tag_commit" HEAD; then
   die "the checkout (${head:0:7}) is ahead of the deployed version $tag: deploy it first (deploy/release.sh), then re-run"
 else
-  die "the checkout (${head:0:7}) and the deployed version $tag are on different lines of history: put the checkout back on main"
+  die "the checkout (${head:0:7}) and the deployed version $tag are on different lines of history: deploy/release.sh $tag puts the checkout at the deployed version"
 fi
 
 # ---------------------------------------------------------------------------------------------

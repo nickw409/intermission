@@ -8,10 +8,11 @@
 #   deploy/release.sh --list                 # the last 5 deployed SHAs (deploy/history;
 #                                            # RECS_HISTORY_FILE overrides it, tests only)
 #
-# Steps: make sure the images exist (if not: pull and verify the CI-published set with
+# Steps: make sure the checkout has no local changes, make sure the images exist (if not: pull and verify the CI-published set with
 # fetch-images.sh, or build them from git when that fails), check that the new recs-model
-# loads the current model artifact (stop, changing nothing, if not: a retrain is needed), set TAG=<sha> in
-# deploy/.env, `docker compose up -d`, wait for /healthz, run deploy/smoke.sh, then record the
+# loads the current model artifact (stop, changing nothing, if not: a retrain is needed), check out
+# the commit (detached: compose.yaml, the Caddyfile and the alert rules are read from the working
+# tree, so they must be the commit's), set TAG=<sha> in deploy/.env, `docker compose up -d`, wait for /healthz, run deploy/smoke.sh, then record the
 # SHA in deploy/history (last 5 kept). Safe to re-run: deploying the running SHA again just
 # re-checks it. Exits non-zero on any failure.
 # shellcheck source=lib.sh
@@ -19,6 +20,9 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 # From an account outside the docker group, re-run this same command as the deploy user.
 run_as_deploy_user "$DEPLOY_DIR/release.sh" "$@"
 
+# Everything below is one function, read whole before it runs: the deploy checks out another
+# commit, which can replace this file while it runs.
+main() {
 HISTORY="$HISTORY_FILE"
 rollback=1
 case "${1:-}" in
@@ -28,6 +32,7 @@ esac
 [[ $# -le 1 ]] || die "usage: deploy/release.sh [--no-rollback] [<sha>] | --list"
 
 require_env_file
+require_clean_checkout
 command -v curl >/dev/null || die "curl is required"
 require_data_dirs db exports posters reports artifacts
 
@@ -81,6 +86,7 @@ fi
 deploy() {
   local t="$1"
   log "deploying $t"
+  checkout_commit "$t" || return 1
   env_set TAG "$t" || return 1
   compose up -d caddy api model || { log "docker compose up failed"; return 1; }
   # Every service must now run the new image (guards against a half-applied `up`).
@@ -137,3 +143,8 @@ else
   log "no automatic rollback (previous: ${previous:-none}); see deploy/runbooks/rollback.md"
 fi
 exit 1
+}
+# On one line, so bash has read it before main runs; exit in case main ever returns, so bash
+# never reads on from a file the checkout may have replaced.
+# shellcheck disable=SC2317
+main "$@"; exit

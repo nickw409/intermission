@@ -59,6 +59,9 @@ stack_init # scrubs the environment; exports RECS_DATA_DIR, RECS_HTTP_PORT and T
 unset TAG
 # The deploy scripts call plain `docker compose -f deploy/compose.yaml` (project name from the
 # file: intermission); point them, and the drill, at scratch everything.
+# release.sh would also check A and B out in this checkout (a developer's): not here. That part
+# has its own test, deploy/tests/test_release_checkout.sh.
+export RECS_RELEASE_CHECKOUT=off
 export COMPOSE_PROJECT_NAME="$STACK_PROJECT" RECS_ENV_FILE="$STACK_DIR/env" \
   RECS_LOCK_FILE="$STACK_DIR/ops.lock" RECS_HISTORY_FILE="$STACK_DIR/history" \
   RECS_DRILL_PROJECT="$drill_project" DRILL_PORT="$drill_port"
