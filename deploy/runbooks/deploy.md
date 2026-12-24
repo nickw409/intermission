@@ -158,16 +158,21 @@ production host every release needs a published image set:
    push to `main`) and re-run its failed jobs, or `gh run rerun <run-id> --failed` from a machine
    with GitHub credentials (the Pi has none). Then run `release.sh <sha>` again.
 2. Only if it cannot be published (a commit older than the publish jobs, say), build it with the
-   firewall lifted for the build. While it is lifted, containers are not kept off the LAN, so
-   keep it short and put it back straight after. Stop the timer too: it re-applies the rules
-   every 15 minutes, which would cut a long build off part-way.
+   firewall lifted for the build. While it is lifted, no container is kept off the LAN, the
+   live recs-api included, and no alert notices, so keep it short. Stop the timer too: it
+   re-applies the rules every 15 minutes, which would cut a long build off part-way. The first
+   line arms a restore that runs by itself in 3 hours, in case the build fails or the session
+   drops before the last lines (if it fires mid-build, the build fails: run the steps again).
 
    ```bash
+   sudo systemd-run --on-active=3h --unit=intermission-firewall-restore \
+     systemctl start intermission-firewall.service intermission-firewall.timer
    sudo systemctl stop intermission-firewall.timer
    sudo intermission-firewall remove
    deploy/build.sh <sha>
    sudo systemctl start intermission-firewall.service intermission-firewall.timer
    sudo intermission-firewall check && echo firewall back
+   sudo systemctl stop intermission-firewall-restore.timer   # no longer needed
    deploy/release.sh <sha>
    ```
 
