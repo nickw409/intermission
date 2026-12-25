@@ -6,8 +6,12 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/nickw409/intermission/api/internal/ratelimit"
 )
 
 // #85: a TMDB 429 pauses every upstream call (posters and details) for
@@ -16,9 +20,10 @@ import (
 // treated as if the upstream limiter had refused them: placeholder or
 // empty details, no-store, nothing remembered.
 //
-// #86: a movie whose fetch keeps meeting a busy TMDB is remembered for
-// busyTTL, then twice that, and so on up to negativeTTL; a success (or a
-// lasting answer) starts it over.
+// #86: a movie whose fetch keeps meeting a busy TMDB (5xx, 408, 425) is
+// remembered for busyTTL, then twice that, and so on up to negativeTTL; a
+// success (or a lasting answer) starts it over. A 429 stays at busyTTL: the
+// global pause handles it.
 
 const clockStart = 1_800_000_000
 
@@ -46,8 +51,12 @@ func pausedFor(t *testing.T, e *env, clk *testClock, want time.Duration) {
 	if got := rec.Header().Get("Cache-Control"); got != "no-store" {
 		t.Errorf("paused placeholder Cache-Control %q, want no-store", got)
 	}
-	if d := decodeDetails(t, e.details("9")); !isEmptyDetails(d, 9) {
+	drec := e.details("9")
+	if d := decodeDetails(t, drec); !isEmptyDetails(d, 9) {
 		t.Fatalf("details fetched during the pause: %+v", d)
+	}
+	if got := drec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Errorf("paused empty details Cache-Control %q, want no-store", got)
 	}
 	if got := e.tmdb.apiHits.Load() + e.tmdb.imgHits.Load(); got != hits {
 		t.Fatalf("%d TMDB requests during the pause", got-hits)
@@ -86,8 +95,8 @@ func TestUpstream429PausesEveryMovie(t *testing.T) {
 		t.Fatal("429 gave a poster")
 	}
 	pausedFor(t, e, clk, 20*time.Second)
-	if e.Logs.String() == "" {
-		t.Error("pause not logged")
+	if n := pauseLogs(e); n != 1 {
+		t.Errorf("pause logged %d times, want once", n)
 	}
 }
 
@@ -287,9 +296,11 @@ func TestDetailsBusyBacksOff(t *testing.T) {
 	if d := decodeDetails(t, e.details("7")); deref(d.Overview) != "Movie 1007." {
 		t.Fatalf("%+v", d)
 	}
-	// A success starts the backoff over: once the cached details go stale
-	// and TMDB is busy again, the movie is remembered for busyTTL only.
-	clk.advance(detailsTTL + time.Second)
+	// A success starts the backoff over: with the cached details gone and
+	// TMDB busy again, the movie is remembered for busyTTL only.
+	if err := os.Remove(filepath.Join(e.dir, "details", "7.json")); err != nil {
+		t.Fatal(err)
+	}
 	e.tmdb.setAPI(func(w http.ResponseWriter, r *http.Request) { http.Error(w, "busy", http.StatusBadGateway) })
 	e.details("7")
 	hits := e.tmdb.apiHits.Load()
@@ -371,5 +382,189 @@ func TestNegCacheBusyStreaksBounded(t *testing.T) {
 	}
 	if n.len() != 0 || n.streaks() != 0 {
 		t.Fatalf("after forget: len %d, streaks %d", n.len(), n.streaks())
+	}
+}
+
+const pauseMessage = "pausing all TMDB requests"
+
+// pauseLogs counts the log lines saying a pause started.
+func pauseLogs(e *env) int { return strings.Count(e.Logs.String(), pauseMessage) }
+
+// warnLogs counts WARN log lines (the access log writes INFO).
+func warnLogs(e *env) int { return strings.Count(e.Logs.String(), `"level":"WARN"`) }
+
+// movieBody is the fake TMDB answer for a TMDB id.
+func movieBody(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimPrefix(r.URL.Path, "/3/movie/")
+	w.Header().Set("Content-Type", "application/json")
+	fmt.Fprintf(w, `{"id":%s,"overview":"Movie %s.","poster_path":"/p%s.jpg","credits":{"cast":[],"crew":[]}}`, id, id, id)
+}
+
+// Calls held back by the pause take no upstream token.
+func TestPausedCallsTakeNoToken(t *testing.T) {
+	clk := &testClock{t: time.Unix(clockStart, 0)}
+	lim := ratelimit.NewGlobal(ratelimit.Config{Every: time.Hour, Burst: 3})
+	e := detailsEnv(t, setup{key: testKey, now: clk.now, limiter: lim}, fellowship)
+	e.tmdb.setAPI(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/3/movie/1007" {
+			tooMany("10")(w, r)
+			return
+		}
+		movieBody(w, r)
+	})
+	e.poster("7") // token 1
+	for range 5 {
+		e.poster("8")
+		e.details("9")
+	}
+	clk.advance(11 * time.Second)
+	if rec := e.poster("8"); !isPoster(rec, 8) { // token 2
+		t.Fatal("poster 8: a paused call took an upstream token")
+	}
+	if d := decodeDetails(t, e.details("9")); deref(d.Overview) != "Movie 1009." { // token 3
+		t.Fatalf("details 9: a paused call took an upstream token: %+v", d)
+	}
+}
+
+// Calls held back by the pause take no lookup token either (and so make
+// no movie lookup).
+func TestPausedCallsTakeNoLookupToken(t *testing.T) {
+	clk := &testClock{t: time.Unix(clockStart, 0)}
+	lookup := ratelimit.NewGlobal(ratelimit.Config{Every: time.Hour, Burst: 3})
+	e := detailsEnv(t, setup{key: testKey, now: clk.now, lookup: lookup}, fellowship)
+	e.tmdb.setAPI(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/3/movie/1007" {
+			tooMany("10")(w, r)
+			return
+		}
+		movieBody(w, r)
+	})
+	e.poster("7") // lookup token 1
+	for range 5 {
+		if rec := e.poster("8"); rec.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("paused poster Cache-Control %q", rec.Header().Get("Cache-Control"))
+		}
+		if rec := e.details("9"); rec.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("paused details Cache-Control %q", rec.Header().Get("Cache-Control"))
+		}
+	}
+	clk.advance(11 * time.Second)
+	if rec := e.poster("8"); !isPoster(rec, 8) { // lookup token 2
+		t.Fatal("poster 8: a paused call took a lookup token")
+	}
+	if d := decodeDetails(t, e.details("9")); deref(d.Overview) != "Movie 1009." { // lookup token 3
+		t.Fatalf("details 9: a paused call took a lookup token: %+v", d)
+	}
+}
+
+// A pause that starts while a poster fetch is between its API call and
+// its image stops the image request; calls held back afterwards log
+// nothing.
+func TestPauseStopsInFlightFetch(t *testing.T) {
+	clk := &testClock{t: time.Unix(clockStart, 0)}
+	e := detailsEnv(t, setup{key: testKey, now: clk.now}, fellowship)
+	e.tmdb.setAPI(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/3/movie/1007":
+			tooMany("20")(w, r)
+			return
+		case "/3/movie/1008":
+			e.poster("7") // starts the pause
+		}
+		movieBody(w, r)
+	})
+	rec := e.poster("8")
+	if !isPlaceholder(rec) {
+		t.Fatal("poster fetched although TMDB paused mid-fetch")
+	}
+	if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Errorf("Cache-Control %q, want no-store", got)
+	}
+	if n := e.tmdb.imgHits.Load(); n != 0 {
+		t.Fatalf("%d image requests after the pause started", n)
+	}
+	warns := warnLogs(e)
+	for range 5 {
+		e.poster("10")
+		e.details("11")
+	}
+	if n := warnLogs(e); n != warns {
+		t.Errorf("%d warnings logged by calls held back by the pause", n-warns)
+	}
+	if n := pauseLogs(e); n != 1 {
+		t.Errorf("pause logged %d times, want once", n)
+	}
+}
+
+// A 429 that arrives while a pause runs extends it without logging again.
+func TestSecond429LoggedOnce(t *testing.T) {
+	clk := &testClock{t: time.Unix(clockStart, 0)}
+	e := detailsEnv(t, setup{key: testKey, now: clk.now}, fellowship)
+	e.tmdb.setAPI(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/3/movie/1007":
+			tooMany("20")(w, r)
+		case "/3/movie/1009":
+			e.poster("7") // starts the pause
+			tooMany("20")(w, r)
+		default:
+			movieBody(w, r)
+		}
+	})
+	e.poster("9")
+	if n := pauseLogs(e); n != 1 {
+		t.Errorf("pause logged %d times, want once", n)
+	}
+}
+
+// Many 429s at once, from posters and details: one pause, logged once, and
+// no data race (run with -race).
+func TestConcurrent429sOnePause(t *testing.T) {
+	clk := &testClock{t: time.Unix(clockStart, 0)}
+	e := detailsEnv(t, setup{key: testKey, now: clk.now}, fellowship)
+	release := make(chan struct{})
+	e.tmdb.setAPI(func(w http.ResponseWriter, r *http.Request) {
+		<-release // let the requests pile up, then answer them all at once
+		tooMany("20")(w, r)
+	})
+	var wg sync.WaitGroup
+	for id := 1; id <= 20; id++ {
+		wg.Add(2)
+		go func() { defer wg.Done(); e.poster(strconv.Itoa(id)) }()
+		go func() { defer wg.Done(); e.details(strconv.Itoa(id + 20)) }()
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for e.tmdb.apiHits.Load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	close(release)
+	wg.Wait()
+	if n := pauseLogs(e); n != 1 {
+		t.Errorf("pause logged %d times, want once", n)
+	}
+	e.tmdb.setAPI(movieBody)
+	pausedFor(t, e, clk, 20*time.Second)
+}
+
+// A 429 is handled by the global pause: it is remembered for the movie for
+// busyTTL as before, but repeated 429s don't grow the movie's wait.
+func TestRepeated429DoesNotBackOff(t *testing.T) {
+	clk := &testClock{t: time.Unix(clockStart, 0)}
+	e := newEnv(t, setup{key: testKey, now: clk.now})
+	e.tmdb.setAPI(tooMany("1"))
+	for i := range 5 {
+		hits := e.tmdb.apiHits.Load()
+		if rec := e.poster("7"); rec.Header().Get("Cache-Control") != "public, max-age=30" {
+			t.Fatalf("429 %d: Cache-Control %q", i+1, rec.Header().Get("Cache-Control"))
+		}
+		if e.tmdb.apiHits.Load() != hits+1 {
+			t.Fatalf("429 %d: TMDB not asked", i+1)
+		}
+		clk.advance(busyTTL - time.Second)
+		e.poster("7")
+		if e.tmdb.apiHits.Load() != hits+1 {
+			t.Fatalf("429 %d: asked again within busyTTL", i+1)
+		}
+		clk.advance(time.Second)
 	}
 }

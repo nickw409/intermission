@@ -29,8 +29,8 @@ import (
 //  1. The movie ID is parsed (digits only) and the disk cache checked.
 //     IDs in the short-lived negative cache (no poster to be had: unknown
 //     movie, no TMDB id, no TMDB poster, a failed fetch; 10 minutes, or
-//     30 seconds after a busy TMDB, doubling for each busy answer in a
-//     row up to 10 minutes) stop here too.
+//     30 seconds after a busy TMDB, doubling for each 5xx, 408 or 425 in
+//     a row up to 10 minutes) stop here too.
 //  2. A token is taken from a global lookup limiter, then the TMDB ID comes
 //     from the movie cache (moviecache; recs-model fills misses). The
 //     limiter comes first so a loop over random IDs can't turn into a flood
@@ -80,9 +80,10 @@ var LookupLimit = ratelimit.Config{Every: 25 * time.Millisecond, Burst: 100}
 // many such movies at most. A movie whose fetch met a busy TMDB (429 or
 // 5xx) is remembered only for busyTTL: long enough that a client looping on
 // it can't hammer TMDB, short enough that the poster shows up soon after
-// TMDB recovers. Each further busy answer in a row doubles that, up to
-// negativeTTL, so a movie TMDB keeps failing on isn't retried every
-// busyTTL forever; a success starts it over.
+// TMDB recovers. Each further busy answer in a row other than a 429 (which
+// pauses all of TMDB instead; pause.go) doubles that, up to negativeTTL, so
+// a movie TMDB keeps failing on isn't retried every busyTTL forever; a
+// success starts it over.
 const (
 	negativeTTL     = 10 * time.Minute
 	busyTTL         = 30 * time.Second
@@ -140,6 +141,12 @@ func isBusy(err error) bool {
 		return true
 	}
 	return false
+}
+
+// isTooMany reports whether err is TMDB answering 429 Too Many Requests.
+func isTooMany(err error) bool {
+	var se statusError
+	return errors.As(err, &se) && se.code == http.StatusTooManyRequests
 }
 
 // placeholderSVG is served whenever a real poster can't be (contracts/
@@ -316,9 +323,16 @@ func (h *handler) noteFailure(ctx context.Context, what string, id int64, err er
 		// Defensive: ctx is detached (WithoutCancel), but a cancellation
 		// must never be remembered as "nothing to fetch".
 	case isBusy(err):
-		// TMDB rate limits us or is failing: remembered briefly, then
-		// longer each time in a row (busyTTL doubling, up to negativeTTL).
-		wait := neg.addBusy(id, busyTTL)
+		// TMDB rate limits us or is failing: remembered briefly. A 429 is
+		// also paused globally (pause.go), so it stays at busyTTL; other
+		// busy answers wait longer each time in a row (busyTTL doubling,
+		// up to negativeTTL).
+		wait := busyTTL
+		if isTooMany(err) {
+			neg.addFor(id, busyTTL)
+		} else {
+			wait = neg.addBusy(id, busyTTL)
+		}
 		h.logger.WarnContext(ctx, what+": TMDB unavailable", "request_id", reqid.FromContext(ctx),
 			"movie_id", id, "retry_seconds", int(wait/time.Second), "err", h.scrub(err))
 	case errors.Is(err, context.DeadlineExceeded) || isTimeout(err):
@@ -403,8 +417,9 @@ func (g *flightGroup) do(id int64, fn func() ([]byte, error)) *flight {
 // errLimited (our budget, or the pause after a TMDB 429) is neither; a
 // transient error (the movie lookup itself failed, e.g. recs-model down) is
 // logged but not remembered; a busy TMDB (isBusy) is logged and remembered
-// for busyTTL, doubling for each in a row (negCache.addBusy); any other
-// error (a lasting TMDB failure) is logged and remembered for negativeTTL.
+// for busyTTL, doubling for each in a row other than a 429
+// (negCache.addBusy); any other error (a lasting TMDB failure) is logged
+// and remembered for negativeTTL.
 var (
 	errNoPoster = errors.New("no poster")
 	errLimited  = errors.New("rate limited")
@@ -422,6 +437,11 @@ func (t transient) Unwrap() error { return t.err }
 
 // fetch runs steps 2-5 above.
 func (h *handler) fetch(ctx context.Context, id int64) ([]byte, error) {
+	// While TMDB requests are paused (pause.go) there is no point in a
+	// movie lookup: don't spend the lookup budget or call recs-model.
+	if h.pause.active(h.now()) {
+		return nil, errLimited
+	}
 	if allowed, _ := h.lookup.Allow(); !allowed {
 		return nil, errLimited
 	}

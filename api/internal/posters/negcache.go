@@ -12,7 +12,7 @@ import (
 // It holds at most max IDs; the oldest additions go first.
 //
 // It also counts, per movie, how many fetches in a row met a busy TMDB
-// (429 or 5xx; see addBusy), so a movie that keeps failing is retried less
+// (5xx, 408 or 425; a 429 pauses all of TMDB instead; see addBusy), so a movie that keeps failing is retried less
 // and less often. Those counts are bounded by max too, oldest-updated
 // first.
 type negCache struct {

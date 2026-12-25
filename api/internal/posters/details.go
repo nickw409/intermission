@@ -182,6 +182,9 @@ func (h *handler) fetchDetailsAndRecord(ctx context.Context, id int64) ([]byte, 
 
 // fetchDetails runs steps 2-4 above.
 func (h *handler) fetchDetails(ctx context.Context, id int64) (MovieDetails, error) {
+	if h.pause.active(h.now()) { // as in fetch: no lookup while paused
+		return MovieDetails{}, errLimited
+	}
 	if allowed, _ := h.lookup.Allow(); !allowed {
 		return MovieDetails{}, errLimited
 	}
