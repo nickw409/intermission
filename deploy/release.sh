@@ -15,7 +15,18 @@
 # tree, so they must be the commit's), set TAG=<sha> in deploy/.env, `docker compose up -d`, wait for /healthz, run deploy/smoke.sh, then record the
 # SHA in deploy/history (last 5 kept). If the monitoring profile runs, recreate Prometheus and
 # Alertmanager so they run the commit's files too (lib.sh refresh_monitoring). Safe to re-run:
-# deploying the running SHA again just re-checks it. Exits non-zero on any failure.
+# deploying the running SHA again just re-checks it.
+#
+# Exit codes:
+#   0   deployed (or re-checked)
+#   75  temporary: nothing changed, and trying again later may work (GitHub or the registry cannot
+#       be reached or took too long, or another operation holds the lock)
+#   other (1 unless a command failed unexpectedly): needs a person. Refused before any change, or
+#       failed after it (rolled back, or not: the log says), or deployed with monitoring not refreshed
+#
+# Steps that could hang have a time limit of their own, so one that does fails like any other (after
+# the switch: with a rollback). Do not wrap the whole script in `timeout`: killed between the switch
+# and the smoke test, it cannot roll back.
 # shellcheck source=lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 # Started as root, or from an account outside the docker group: re-run as the deploy user.
@@ -63,7 +74,7 @@ fi
 # With a SHA, fetch first, so a commit pushed since the last fetch is known and origin/main is
 # current for the checks below (no SHA: latest_green_main just fetched).
 if [[ ${#image_args[@]} -eq 0 ]] && checkout_managed; then
-  git_repo fetch --quiet origin || log "WARNING: git fetch failed; using the commits this checkout has"
+  git_fetch || log "WARNING: git fetch failed; using the commits this checkout has"
 fi
 tag="$(short_sha "$1")"
 new_commit="$(git_repo rev-parse --verify --quiet --end-of-options "$1^{commit}")"
@@ -118,7 +129,8 @@ deploy() {
   log "deploying $t"
   checkout_commit "$2" "${3:-}" || return 1
   env_set TAG "$t" || return 1
-  compose up -d caddy api model || { log "docker compose up failed"; return 1; }
+  RECS_COMPOSE_LIMIT="${RECS_UP_TIMEOUT:-300}" compose up -d caddy api model \
+    || { log "docker compose up failed (or took more than ${RECS_UP_TIMEOUT:-300} s)"; return 1; }
   # Every service must now run the new image (guards against a half-applied `up`).
   local svc img
   for svc in caddy api model; do
@@ -130,7 +142,8 @@ deploy() {
   port="${RECS_HTTP_PORT:-$(env_get RECS_HTTP_PORT)}"
   wait_healthy "http://127.0.0.1:${port:-8080}/healthz" "$(origin_host "$origin")" 120 \
     || { log "/healthz did not become healthy within 120 s"; return 1; }
-  "$DEPLOY_DIR/smoke.sh"
+  limit "${RECS_SMOKE_TIMEOUT:-180}" "$DEPLOY_DIR/smoke.sh" \
+    || { log "smoke test failed (or took more than ${RECS_SMOKE_TIMEOUT:-180} s)"; return 1; }
 }
 
 if deploy "$tag" "$new_commit"; then

@@ -18,6 +18,9 @@
 #   - a checkout that fails: B never starts, and TAG is not written
 #   - re-deploying the running commit leaves HEAD alone; RECS_RELEASE_CHECKOUT=off never moves it
 #   - untracked files in the checkout survive a deploy
+#   - an artifact the new recs-model refuses (3), no CURRENT (4), or a check that hangs: exit 1,
+#     nothing changed; only a refusal records artifact_check 1; a hung check's container is removed
+#   - a `compose up` or a smoke test that hangs is stopped and rolled back, never left half-done
 #   - a release that succeeds refreshes a running monitoring profile (after caddy, api and model);
 #     one that fails, or with monitoring not running, does not; a failed refresh exits non-zero
 #     but keeps the release (no rollback) and records job status monitoring_reload
@@ -52,6 +55,7 @@ cat > "$tmp/seed/deploy/smoke.sh" <<'EOF'
 #!/usr/bin/env bash
 t="$(sed -n 's/^TAG=//p' "$RECS_ENV_FILE" | tail -n 1)"
 echo "smoke $t" >> "$STUB_LOG"
+[[ "${STUB_HANG:-}" != "smoke $t" ]] || sleep 8
 [[ "$t" != "${STUB_SMOKE_FAIL:-none}" ]] && exit 0
 # STUB_SMASH: a failing release that also left a change in a tracked file. STUB_PLANT: one that
 # left an untracked file where A has one (as Docker does with a missing bind-mount source).
@@ -111,12 +115,15 @@ case "$a" in
   *" --profile monitoring up -d "*)
     [[ -z "${STUB_MON_UP_FAIL:-}" ]] || exit 1
     [[ "$a" != *" --force-recreate "* ]] || echo $(( $(cat "$STUB_LOG.recreated" 2>/dev/null || echo 0) + 1 )) > "$STUB_LOG.recreated" ;;
-  *" up -d "*) echo "up $(tag) $(cat "$STUB_REPO/deploy/compose.yaml") head=$(git -C "$STUB_REPO" rev-parse --short=7 HEAD)" >> "$STUB_LOG" ;;
+  *" up -d "*) echo "up $(tag) $(cat "$STUB_REPO/deploy/compose.yaml") head=$(git -C "$STUB_REPO" rev-parse --short=7 HEAD)" >> "$STUB_LOG"
+    [[ "${STUB_HANG:-}" != "up $(tag)" ]] || sleep 8 ;;
   *" ps -q "*) echo "cid" ;;
   *" model-check --help "*) echo "usage: recs-model --check" ;;
   *" model-check "*)
     f=""; prev=""; for x in "$@"; do [[ "$prev" == -f ]] && f="$x"; prev="$x"; done
     echo "check $(cat "$f")" >> "$STUB_LOG"
+    [[ "${STUB_HANG:-}" != check ]] || sleep 8
+    [[ -z "${STUB_CHECK_RC:-}" ]] || exit "$STUB_CHECK_RC"
     printf 'version=v1\ngit_sha=%s\nmodels=knn\n' "$STUB_TRAINED_AT" ;;
 esac
 exit 0
@@ -408,6 +415,31 @@ host
 rel "$B" -- STUB_MON=1
 grep -q 'intermission_job_last_status{task="monitoring_reload"} 0' "$tmp/data/ops/textfile/intermission_job_monitoring_reload.prom" 2>/dev/null &&
   ok "job status monitoring_reload 0 after a good refresh" || bad "no monitoring_reload 0"
+
+echo "== the artifact check stops the release: exit 1, nothing changed"
+prom="$tmp/data/ops/textfile/intermission_job_artifact_check.prom"
+for how in 3 4 hang; do
+  host
+  if [[ $how == hang ]]; then rel "$B" -- STUB_HANG=check RECS_CHECK_TIMEOUT=1
+  else rel "$B" -- STUB_CHECK_RC="$how"; fi
+  [[ $rc -eq 1 ]] && ok "$how: exit 1" || bad "$how: exit $rc: $out"
+  [[ "$(head_)" == "$A" && "$(tag_)" == "$a" ]] && ! grep -q '^up ' "$tmp/log" && ok "$how: nothing changed" || bad "$how: head=$(head_) TAG=$(tag_) log: $(cat "$tmp/log")"
+  if [[ $how == 3 ]]; then
+    grep -q '{task="artifact_check"} 1' "$prom" 2>/dev/null && ok "3: artifact_check 1 recorded" || bad "3: no artifact_check 1"
+  else
+    [[ ! -e "$prom" ]] && ok "$how: no artifact_check recorded" || bad "$how: $(cat "$prom")"
+  fi
+done
+name="$(sed -n 's/.* --name \([^ ]*\) model-check$/\1/p' "$tmp/log.docker" | tail -n 1)"
+[[ -n "$name" ]] && grep -qx "rm -f $name" "$tmp/log.docker" && ok "hang: its container is removed" || bad "docker: $(cat "$tmp/log.docker")"
+
+echo "== a step that hangs after the switch is stopped and rolled back"
+for how in up smoke; do
+  host
+  rel "$B" -- STUB_HANG="$how $b" RECS_UP_TIMEOUT=2 RECS_SMOKE_TIMEOUT=2
+  [[ $rc -eq 1 && "$(head_)" == "$A" && "$(tag_)" == "$a" ]] && ok "$how: back at A, exit 1" || bad "$how: rc=$rc head=$(head_) TAG=$(tag_): $out"
+  grep -q "rolled back to $a" <<<"$out" && ok "$how: rollback logged" || bad "$how: out: $out"
+done
 
 echo "== untracked files survive"
 host

@@ -20,6 +20,23 @@ TAG_PLACEHOLDER=0000000
 
 log() { printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >&2; }
 die() { log "ERROR: $*"; exit 1; }
+# die_temporary: like die, for a failure that changed nothing and may pass by itself (GitHub or the
+# registry unreachable, another operation holding the lock): exit 75, sysexits.h's EX_TEMPFAIL.
+# An unattended caller may simply try again later; exit 1 needs a person.
+die_temporary() { log "ERROR (temporary): $*"; exit 75; }
+
+# limit SECONDS CMD [ARG...]: run an external command (not a shell function) for at most SECONDS,
+# then stop it and what it started (TERM, KILL 10 s later). Exit status: CMD's, or 124 (137 if it
+# took the KILL) past the limit. From a terminal, --foreground keeps Ctrl-C working; then only CMD
+# itself is signalled.
+limit() {
+  local seconds="$1" opts=(--kill-after=10)
+  shift
+  [[ ! -t 0 ]] || opts+=(--foreground)
+  timeout "${opts[@]}" "$seconds" "$@"
+}
+# timed_out STATUS: whether limit's exit status means the time ran out.
+timed_out() { [[ "$1" == 124 || "$1" == 137 ]]; }
 
 # docker_denied OUTPUT: OUTPUT is Docker's "permission denied" error for the daemon socket (this
 # user is neither root nor in the docker group), as opposed to any other Docker or registry error.
@@ -123,13 +140,14 @@ require_env_file() {
 
 # acquire_lock NAME [WAIT_SECONDS]: take the one lock shared by release, backup, nightly and
 # restore-drill, so they never run over each other. Waits up to WAIT_SECONDS (default 3600),
-# then fails naming the holder. Scripts started by a holder (nightly -> backup.sh) inherit it.
+# then fails (temporary, exit 75) naming the holder. Scripts started by a holder (nightly ->
+# backup.sh) inherit it.
 acquire_lock() {
   local name="$1" wait="${2:-3600}" lock="${RECS_LOCK_FILE:-$DEPLOY_DIR/ops.lock}"
   [[ -n "${INTERMISSION_LOCK_HELD:-}" ]] && return 0
   exec 9<>"$lock"
   if ! flock -w "$wait" 9; then
-    die "$name: another deploy operation is running ($(cat "$lock" 2>/dev/null || echo unknown)); waited ${wait}s"
+    die_temporary "$name: another deploy operation is running ($(cat "$lock" 2>/dev/null || echo unknown)); waited ${wait}s"
   fi
   printf '%s pid %s since %s\n' "$name" "$$" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$lock"
   export INTERMISSION_LOCK_HELD="$name"
@@ -174,9 +192,12 @@ env_set() {
   mv -f "$tmp" "$ENV_FILE"
 }
 
-# compose ARGS...: docker compose for the production project.
+# compose ARGS...: docker compose for the production project. `RECS_COMPOSE_LIMIT=<seconds>
+# compose ...` stops it after that long (limit).
 compose() {
-  docker compose --project-directory "$DEPLOY_DIR" --env-file "$ENV_FILE" -f "$COMPOSE_FILE" "$@"
+  local run=()
+  [[ -z "${RECS_COMPOSE_LIMIT:-}" ]] || run=(limit "$RECS_COMPOSE_LIMIT")
+  "${run[@]}" docker compose --project-directory "$DEPLOY_DIR" --env-file "$ENV_FILE" -f "$COMPOSE_FILE" "$@"
 }
 
 # short_sha REF: 7-character SHA of a commit that exists in this repository. Images loaded
@@ -200,6 +221,10 @@ checkout_managed() { [[ "${RECS_RELEASE_CHECKOUT:-on}" != off ]]; }
 # git_repo ARGS...: git in the checkout, without hooks (a commit that adds one must not get it
 # run by the checkout that brings it in) and without replace refs (a full id means that commit).
 git_repo() { GIT_NO_REPLACE_OBJECTS=1 git -c core.hooksPath=/dev/null -C "$REPO_DIR" "$@"; }
+
+# git_fetch: update origin's refs, giving up after 2 minutes (a stalled connection has no limit
+# of its own, and release.sh holds ops.lock meanwhile).
+git_fetch() { limit 120 git -c core.hooksPath=/dev/null -C "$REPO_DIR" fetch --quiet origin; }
 
 # checkout_conflicts GIT DIR FROM TO: print what of work tree DIR checking out commit TO over
 # commit FROM would replace or delete although FROM does not track it, or that git status does
@@ -356,7 +381,7 @@ if problems:
 # API cannot be asked: it never falls back to an older commit because of an API failure.
 latest_green_main() {
   local sha rc shas
-  git_repo fetch --quiet origin || die "git fetch failed"
+  git_fetch || die_temporary "git fetch failed"
   shas="$(git_repo rev-list --first-parent --max-count=20 refs/remotes/origin/main)" \
     || die "cannot list commits on origin/main"
   for sha in $shas; do
@@ -365,7 +390,7 @@ latest_green_main() {
     case "$rc" in
       0) printf '%s\n' "$sha"; return 0 ;;
       1) ;;
-      *) die "cannot check CI status on GitHub; deploy a SHA explicitly or retry later" ;;
+      *) die_temporary "cannot check CI status on GitHub; deploy a SHA explicitly or retry later" ;;
     esac
   done
   die "none of the last 20 commits on origin/main passed ci.yml and release.yml"
@@ -411,7 +436,8 @@ require_build_network() {
 # published, a local build (build.sh). With --verified-only there is no local build: the images
 # must come from the registry and pass verification. An image that is published but fails
 # verification stops the release: that is a security event, not a missing build. Logs which path
-# it took. Dies if images are still missing.
+# it took. Dies if images are still missing. The fetch may take RECS_FETCH_TIMEOUT seconds (default
+# 1800: the whole set over a home connection); past that it stops, with no local build.
 obtain_images() {
   local tag rc=0 verified_only=0
   [[ "${2:-}" == --verified-only ]] && verified_only=1
@@ -420,12 +446,13 @@ obtain_images() {
     log "images for $tag: already present locally"
     return 0
   fi
-  "$DEPLOY_DIR/fetch-images.sh" "$1" || rc=$?
+  limit "${RECS_FETCH_TIMEOUT:-1800}" "$DEPLOY_DIR/fetch-images.sh" "$1" || rc=$?
+  ! timed_out "$rc" || die_temporary "images for $tag: fetching them took more than ${RECS_FETCH_TIMEOUT:-1800} s; nothing deployed"
   case "$rc" in
     0) job_status image_verify 0
        log "images for $tag: pulled from the registry and verified" ;;
     2) if [[ $verified_only -eq 1 ]]; then
-         die "images for $tag: not available from the registry, and this release only deploys verified registry images (name the SHA to allow a local build)"
+         die_temporary "images for $tag: not available from the registry, and this release only deploys verified registry images (name the SHA to allow a local build)"
        fi
        require_build_network "$tag"
        log "images for $tag: not available from the registry; building locally (deploy/build.sh)"
@@ -532,8 +559,8 @@ refresh_monitoring() {
     return 1
   fi
   log "recreating Prometheus and Alertmanager with this commit's config and rules"
-  compose --profile monitoring up -d || { log "docker compose --profile monitoring up -d failed"; return 1; }
-  compose --profile monitoring up -d --force-recreate --no-deps prometheus alertmanager \
+  RECS_COMPOSE_LIMIT=600 compose --profile monitoring up -d || { log "docker compose --profile monitoring up -d failed"; return 1; }
+  RECS_COMPOSE_LIMIT=600 compose --profile monitoring up -d --force-recreate --no-deps prometheus alertmanager \
     || { log "recreating Prometheus and Alertmanager failed"; return 1; }
   if ! prom_id="$(monitoring_id prometheus)" || ! am_id="$(monitoring_id alertmanager)" \
     || [[ -z "$prom_id" || -z "$am_id" ]]; then
@@ -595,9 +622,13 @@ require_data_dirs() {
 #   other: the check could not be run (Docker or compose error, the reason is logged)
 # Images built before --check existed (a rollback to an older release) cannot be asked; only for
 # them is the check skipped with a warning. Any failure to even start the image stops instead.
+# Each run may take RECS_CHECK_TIMEOUT seconds (default 120; it takes about 2). Stopping the docker
+# client does not always stop its container, so the containers are named and removed after that.
 check_artifact() {
-  local help rc=0
-  if ! help="$(TAG="$1" compose run --rm --no-deps --pull never -T model-check --help 2>&1)"; then
+  local help rc=0 seconds="${RECS_CHECK_TIMEOUT:-120}" name="intermission-model-check-$$"
+  help="$(TAG="$1" RECS_COMPOSE_LIMIT="$seconds" compose run --rm --no-deps --pull never -T --name "$name" model-check --help 2>&1)" || rc=$?
+  if ((rc)); then
+    ! timed_out "$rc" || docker rm -f "$name" >/dev/null 2>&1 || true
     log "ERROR: could not start recs-model:$1 to check the artifact:"
     printf '%s\n' "$help" >&2
     return 2
@@ -606,7 +637,11 @@ check_artifact() {
     log "WARNING: recs-model:$1 predates --check; skipping the artifact preflight"
     return 0
   fi
-  TAG="$1" compose run --rm --no-deps --pull never -T model-check || rc=$?
+  TAG="$1" RECS_COMPOSE_LIMIT="$seconds" compose run --rm --no-deps --pull never -T --name "$name" model-check || rc=$?
+  if timed_out "$rc"; then
+    log "ERROR: recs-model:$1 --check was stopped after $seconds s, or killed (exit $rc; 137 can also mean out of memory)"
+    docker rm -f "$name" >/dev/null 2>&1 || true
+  fi
   return "$rc"
 }
 

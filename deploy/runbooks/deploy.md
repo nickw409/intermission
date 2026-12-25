@@ -124,6 +124,27 @@ If a step after the check fails it prints the last 50 log lines and **rolls back
 previous `TAG`, with its files (pass `--no-rollback` to keep the failed version up for debugging). Exit code is
 non-zero either way. Re-running the same SHA is safe: it just re-checks it.
 
+Exit codes:
+
+| `release.sh` exit | Meaning | What to do |
+|---|---|---|
+| 0 | Deployed, or the running SHA re-checked | Nothing |
+| 75 | Temporary, nothing changed: GitHub or the registry could not be reached or took too long, or another operation holds the lock | Run it again later |
+| anything else (normally 1) | Refused before any change; or failed after it (the log says whether it rolled back); or deployed, but monitoring was not refreshed | Read the log |
+
+Steps that could hang have time limits (seconds; set the variable to change one). Past its limit a
+step is stopped and counts as failed, so after the switch it rolls back:
+
+| Step | Limit | Variable |
+|---|---|---|
+| Fetching and verifying the images (exit 75, no local build) | 1800 | `RECS_FETCH_TIMEOUT` |
+| Each run of the artifact check (normally about 2 s) | 120 | `RECS_CHECK_TIMEOUT` |
+| `docker compose up` of caddy, api and model | 300 | `RECS_UP_TIMEOUT` |
+| `smoke.sh` | 180 | `RECS_SMOKE_TIMEOUT` |
+
+Don't wrap `release.sh` itself in `timeout`: killed after the switch, it cannot roll back. A local
+build (`build.sh`) has no limit.
+
 Database migrations run automatically when recs-api starts and must work with both the old
 and new recs-api (add columns, never rename or drop in the same release; spec "Build and
 deploy"). recs-api takes its own backup before migrating.
