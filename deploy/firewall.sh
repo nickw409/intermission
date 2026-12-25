@@ -442,6 +442,7 @@ status_on_exit() {
 
 # take_lock: wait for any other apply or remove (the timer's, or one by hand) to finish.
 take_lock() {
+	need flock util-linux
 	exec 9>>"$STATE.lock"
 	flock -w "$LOCK_WAIT" 9 ||
 		die "another intermission-firewall apply or remove is still running after ${LOCK_WAIT}s ($STATE.lock)"
@@ -453,6 +454,13 @@ cmd_apply() {
 	take_lock
 	need nft nftables
 	need ip iproute2
+	# The live table is not what this script last loaded: something else deleted, flushed or
+	# edited it since. Looked at first, so it is recorded (alert FirewallRepaired) whatever the
+	# new ruleset is, and also when this apply is then refused.
+	if [[ -f $STATE.live ]] && [[ "$(live)" != "$(cat "$STATE.live")" ]]; then
+		REPAIRED=1
+		warn "table inet $TABLE was changed or removed since it was applied: restoring it"
+	fi
 	local new tmp
 	new="$(render)"
 	tmp="$(mktemp)"
@@ -460,13 +468,6 @@ cmd_apply() {
 	printf '%s\n' "$new" >"$tmp"
 	nft -c -f "$tmp" || die "nft rejected the ruleset; nothing was changed"
 	warnings
-	# The live table is not what this script last loaded: something else deleted, flushed or
-	# edited it since. Recorded whatever the new ruleset is (alert FirewallRepaired), so a
-	# change of settings or routes in the same window cannot hide it.
-	if [[ -f $STATE.live ]] && [[ "$(live)" != "$(cat "$STATE.live")" ]]; then
-		REPAIRED=1
-		warn "table inet $TABLE was changed or removed since it was applied: restoring it"
-	fi
 	# Skip only if the ruleset is the same AND the live table is still exactly what was loaded,
 	# so a flushed chain or a deleted rule gets repaired. Skipping keeps the drop counters.
 	if ((!REPAIRED)) && [[ -f $STATE && -f $STATE.live ]] && cmp -s "$tmp" "$STATE"; then

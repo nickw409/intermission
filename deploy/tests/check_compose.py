@@ -286,6 +286,10 @@ def check_alerting(variant, cfg):
     # could push to, no admin or lifecycle API. A new flag has to be added here on purpose.
     prom = services.get("prometheus")
     if prom:
+        # Ways to point the scrape target's name elsewhere, or pass flags the allowlist never sees.
+        for key in ("entrypoint", "extra_hosts", "links", "external_links"):
+            if prom.get(key):
+                fail(variant, f"prometheus: sets {key}")
         allowed = {"--config.file=/etc/prometheus/prometheus.yml", "--storage.tsdb.path=/prometheus",
                    "--storage.tsdb.retention.time=30d", "--web.listen-address=0.0.0.0:9090",
                    "--web.external-url=http://prometheus:9090"}
@@ -356,6 +360,10 @@ def check_firewall_scrape():
         errors.append("[prometheus] no job host-firewall scraping firewall-exporter:9100")
     if "honor_labels" in text:
         errors.append("[prometheus] honor_labels is set: a target could then claim job=\"host-firewall\"")
+    # No relabelling or static label may set job: only job_name does.
+    if re.search(r"target_label:\s*['\"]?job\b", text) or re.search(r"^\s+(-\s+)?job:", text, re.M) \
+            or re.search(r"labels:\s*\{[^}]*\bjob\s*:", text):
+        errors.append("[prometheus] a relabel or static label sets job: only job_name may")
     node = by_name.get("node", "")
     if not re.search(r"metric_relabel_configs:\s*\n\s*- source_labels: \[__name__\]\s*\n\s*regex: intermission_firewall_\.\*\s*\n\s*action: drop", node):
         errors.append("[prometheus] the node job does not drop intermission_firewall_.* (metric_relabel_configs)")

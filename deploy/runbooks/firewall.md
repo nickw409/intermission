@@ -216,7 +216,7 @@ Prometheus takes no pushed series. With the `monitoring` profile running:
 | --- | --- | --- | --- |
 | `FirewallNotLoaded` | page | the table is gone: containers, recs-api included, can reach the LAN and the tailnet | `sudo systemctl start intermission-firewall.service`, then `sudo intermission-firewall check`; if apply fails, `journalctl -u intermission-firewall` |
 | `FirewallApplyFailed` | warn | the last apply was refused (usually a bad setting in `/etc/default/intermission-firewall`); the rules loaded before stay | `journalctl -u intermission-firewall`, fix the setting, start the service again |
-| `FirewallRepaired` | page (for an hour; a reboot clears it early) | an apply found the table deleted, flushed or edited since it loaded it, and put it back. Nothing in the stack does that | find out who or what did, before anything else: `journalctl -u intermission-firewall` shows when, and `sudo journalctl --since -2h` around it. Root and the docker group can do it; so can `systemctl restart nftables` (it flushes the whole ruleset). One harmless cause: an nftables upgrade (`/var/log/apt/history.log`) that changes how `nft list` prints the table pages once. If it is unexplained, treat it as a possible compromise (`take-offline.md`) |
+| `FirewallRepaired` | page (for an hour; a reboot clears it early) | an apply found the table deleted, flushed or edited since it loaded it, and put it back. Nothing in the stack does that | find out who or what did, before anything else: `journalctl -u intermission-firewall` shows when, and `sudo journalctl --since -2h` around it. Root and the docker group can do it; so can `systemctl restart nftables` (it flushes the whole ruleset). Harmless causes, each paging once: an nftables upgrade (`/var/log/apt/history.log`) that changes how `nft list` prints the table, and a time daemon's user removed (`nft list` then shows its uid instead of its name). If it is unexplained, treat it as a possible compromise (`take-offline.md`) |
 | `FirewallStatusStale` | page | no apply or remove for 45 minutes, for 10 more (the Pi has no clock battery, so a boot can stamp a stale time until the next run): the timer is stopped | `sudo systemctl start intermission-firewall.service intermission-firewall.timer` |
 | `FirewallStatusMissing` | page | no status at all for 15 minutes: the installed script predates the status file, or `firewall-exporter` is down or cannot read the directory | install the current script ("Updating it"); `docker compose ps firewall-exporter`; `ls -ld /run/intermission-firewall-metrics` must show `root root` and `drwxr-xr-x` |
 
@@ -228,7 +228,8 @@ at the next apply, within 15 minutes, and `FirewallRepaired` pages; with the tim
 runs, so a table that is gone between two runs goes unseen until the next one, and one that root
 puts back exactly as it was before the next run goes unseen altogether: these alerts catch
 accidents and a table left off, not a careful root. `apply` and `remove` take a lock
-(`/run/intermission-firewall.nft.lock`), so one run by hand waits for the timer's.
+(`/run/intermission-firewall.nft.lock`), so one run by hand waits for the timer's (up to 2
+minutes; one that gives up counts as a failed apply, `FirewallApplyFailed`).
 
 The exporter's bind mount holds on to the directory it saw when it started: if the directory is
 ever deleted and made again, restart `firewall-exporter` (otherwise `FirewallStatusStale` pages).

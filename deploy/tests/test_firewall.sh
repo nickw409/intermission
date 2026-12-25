@@ -437,6 +437,12 @@ nft delete table inet intermission_fw
 RECS_FW_EXTRA_BLOCK="203.0.113.99/32" fw apply >/dev/null 2>&1
 repaired "deleted table, then new settings"
 fw apply >/dev/null 2>&1
+# Flushed, and the next apply is refused (a bad setting): the tampering is still recorded.
+old_repair
+nft flush chain inet intermission_fw from_containers
+RECS_FW_TAILSCALE_PORT=99999 fw apply >/dev/null 2>&1 && bad "bad port accepted" || true
+repaired "flushed chain, then a refused apply"
+fw apply >/dev/null 2>&1
 REPAIR_TS="$(repair_ts)"
 rc=0; run_probe api tcp 192.168.77.1 80 || rc=$?
 ((rc == 1)) && ok "api -> router:80 blocked again" || bad "api -> router:80 rc=$rc after repair"
@@ -510,9 +516,11 @@ RECS_FW_LOCK_WAIT=1 fw apply >"$tmp/out" 2>&1 && bad "apply ran while the lock w
 grep -q 'another intermission-firewall' "$tmp/out" && ok "said why" || bad "no reason: $(cat "$tmp/out")"
 RECS_FW_LOCK_WAIT=1 fw remove >"$tmp/out" 2>&1 && bad "remove ran while the lock was held" || ok "remove refused while the lock was held"
 nft list table inet intermission_fw >/dev/null 2>&1 && ok "table still loaded" || bad "remove deleted the table without the lock"
-wait "$holder"
-fw apply >"$tmp/out" 2>&1 && ok "apply runs once the lock is free" || bad "apply after the lock: $(cat "$tmp/out")"
+RECS_FW_LOCK_WAIT=30 fw apply >"$tmp/out" 2>&1 && ok "a waiting apply runs once the lock is free" ||
+	bad "waiting apply: $(cat "$tmp/out")"
+kill -0 "$holder" 2>/dev/null && bad "apply ran before the holder let go" || ok "it waited for the holder"
 grep -q unchanged "$tmp/out" && ok "nothing to repair" || bad "apply after the lock: $(cat "$tmp/out")"
+wait "$holder" || true
 
 echo "== status file: a bad directory is never written through, and never fails apply"
 mkdir "$tmp/elsewhere"
