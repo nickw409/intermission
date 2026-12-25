@@ -248,12 +248,13 @@ echo "== release.sh without Docker access: re-runs itself as the deploy user, be
 mkdir -p "$tmp/denied"
 printf '#!/usr/bin/env bash\necho "permission denied while trying to connect to the docker API at unix:///var/run/docker.sock" >&2\nexit 1\n' > "$tmp/denied/docker"
 printf '#!/usr/bin/env bash\n{ printf "sudo"; printf " [%%s]" "$@"; echo; } >> "$STUB_LOG"\n' > "$tmp/denied/sudo"
-printf '#!/usr/bin/env bash\ncase "$*" in -un) echo admin ;; "-u -- deploy") echo 1001 ;; "-nG -- deploy") echo "deploy docker" ;; *) exit 1 ;; esac\n' > "$tmp/denied/id"
+printf '#!/usr/bin/env bash\ncase "$*" in -un) echo admin ;; -u) echo 1000 ;; "-u -- deploy") echo 1001 ;; "-nG -- deploy") echo "deploy docker" ;; *) exit 1 ;; esac\n' > "$tmp/denied/id"
 chmod +x "$tmp/denied/docker" "$tmp/denied/sudo" "$tmp/denied/id"
 deploy_dir="$(cd "$tmp/repo/deploy" && pwd -P)"
 # Without overrides (sudo would drop them): the re-run, with its own path and arguments.
 : > "$tmp/log"
-scrub=(); for v in $(compgen -e); do [[ "$v" == RECS_* || "$v" == TAG || "$v" == COMPOSE_* ]] && scrub+=(-u "$v"); done
+scrub=(-u DOCKER_HOST -u DOCKER_CONTEXT)
+for v in $(bash -c "source '$tmp/repo/deploy/lib.sh'; dropped_overrides"); do scrub+=(-u "$v"); done
 out="$(env "${scrub[@]}" PATH="$tmp/denied:$tmp/bin:$PATH" STUB_LOG="$tmp/log" STUB_DIR="$tmp/stub" \
   "$tmp/repo/deploy/release.sh" --no-rollback "$(c 4)" 2>&1)"; rc=$?
 [[ $rc -eq 0 ]] && grep -qxF "sudo [-u] [deploy] [-H] [--] [$deploy_dir/release.sh] [--no-rollback] [$(c 4)]" "$tmp/log" \

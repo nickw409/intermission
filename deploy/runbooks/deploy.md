@@ -11,14 +11,16 @@ deploy` (`build.sh` does the same):
   `data/ops/` stay the deploy user's files (as root they would be root-owned and mode 0600, and
   the nightly and backup jobs could no longer read them). Root still reads `deploy/lib.sh` from the
   checkout before it switches, so prefer starting it as the deploy user. As root it runs as root
-  only on a host with no deploy user whose checkout is root's own (a dev machine); it refuses if
+  only on a host with no deploy user, and there only if the checkout is root's own or
+  `RECS_RELEASE_CHECKOUT=off` (a dev machine); it refuses if
   the deploy user exists but is not in the `docker` group (add it: `sudo usermod -aG docker
   deploy`), and if there is no user `deploy` but the checkout belongs to someone else (set
   `RECS_DEPLOY_USER` to that user).
 
 `sudo` resets the environment, so overrides would not reach the re-run: with any of `RECS_*`
-(other than `RECS_DEPLOY_USER`), `COMPOSE_*`, `TAG`, `DOCKER_HOST` or `DOCKER_CONTEXT` set it stops
-instead of switching, and names them. Pass overrides as the deploy user yourself, from the repo
+(other than `RECS_DEPLOY_USER`), `COMPOSE_*`, `TAG`, `DOCKER_HOST`, `DOCKER_CONTEXT`, the names
+`compose.yaml` reads (`MODEL_*`, `TRAIN_*`, `TMDB_API_KEY`, `GRAFANA_*`, `NODE_EXPORTER_*`) or
+`smoke.sh`'s `SMOKE_*` set it stops instead of switching, and names them. Pass overrides as the deploy user yourself, from the repo
 root: `sudo -u deploy -H env RELEASE_LOCK_WAIT=600 deploy/release.sh` (`RELEASE_LOCK_WAIT` and
 `BUILD_JOBS` are simply dropped by a re-run). `RECS_DEPLOY_USER` names a deploy user other than
 `deploy`; it must exist, be in the `docker` group and not be root.
