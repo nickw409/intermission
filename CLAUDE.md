@@ -115,6 +115,7 @@ build/release/recs-train eval --dataset ml-latest-small --model pop --config con
 make -C api check            # go vet, staticcheck, govulncheck, go test -race
 npm --prefix web run check   # stale-API-types check, typecheck, lint, test, build
 (cd tools/contracts && npm ci && npm run validate)   # every fixture vs its contract
+npm --prefix web run build   # the dev overlay mounts web/dist, so build it first
 docker compose -f deploy/compose.yaml -f deploy/compose.dev.yaml up
 ```
 
