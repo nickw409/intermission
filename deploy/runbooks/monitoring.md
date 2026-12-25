@@ -98,10 +98,12 @@ The steps below are what it does, for reference and for fixing a step by hand.
    ```bash
    sudo -u deploy -H docker compose -f deploy/compose.yaml --profile dashboards rm -sf grafana
    ```
-   `release.sh` restarts only caddy, api and model: after a deploy that changes monitoring
-   files, run the `up -d` above again, then recreate Prometheus. It reads its config and rules
-   only when it starts, and a checkout replaces those files, so a running one keeps the old
-   ones. Check that it has them:
+   Prometheus and Alertmanager read their config and rules only when they start, and a
+   checkout replaces those files, so a running one keeps the old ones. `release.sh` brings a
+   running monitoring profile up to the deployed commit by itself (`deploy.md`, step 10) and
+   says so, or exits non-zero. By hand (after a release that reported a failure there, or one
+   from before step 10 existed), run the `up -d` above again, then recreate Prometheus and
+   check that it has the commit's files:
    ```bash
    sudo -u deploy -H docker compose -f deploy/compose.yaml --profile monitoring up -d --force-recreate prometheus
    curl -s http://127.0.0.1:9090/api/v1/targets | grep -o '"scrapePool":"[a-z-]*"\|"health":"[a-z]*"' | paste - -

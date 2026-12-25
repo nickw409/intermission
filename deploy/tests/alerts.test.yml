@@ -144,6 +144,20 @@ tests:
               summary: 'backup failed on its last run'
               runbook: deploy/runbooks/nightly-jobs.md
 
+  # A failed monitoring refresh by release.sh (the profile may run old rules) fires JobFailed.
+  - interval: 1m
+    input_series:
+      - series: 'intermission_job_last_status{task="monitoring_reload"}'
+        values: '1x10'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: JobFailed
+        exp_alerts:
+          - exp_labels: { severity: warn, task: monitoring_reload }
+            exp_annotations:
+              summary: 'monitoring_reload failed on its last run'
+              runbook: deploy/runbooks/nightly-jobs.md
+
   # Restore drill: stale after 35 days without a successful run, not before.
   # Last success at t=0 (Unix time 0 in the test clock).
   - interval: 1d

@@ -59,6 +59,8 @@ jobs:
         run: deploy/tests/test_release_latest.sh
       - name: release.sh deploys the commit's files (checkout, rollback, local changes refused)
         run: deploy/tests/test_release_checkout.sh
+      - name: release.sh refreshes a running monitoring profile (recreate, rules check)
+        run: deploy/tests/test_release_monitoring.sh
       - name: init-data.sh owners and modes (as root, in a container)
         run: deploy/tests/test_init_data.sh
       - name: nightly.sh steps (retrain local / off)

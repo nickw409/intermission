@@ -86,7 +86,16 @@ host firewall").
 8. runs `deploy/smoke.sh` (healthz, SPA headers, login as the smoke account, `/api/me`,
    `/api/recommend`, logout),
 9. records the SHA in `deploy/history` (last 5),
-10. notes whether the serving artifact was trained by older training code (see below).
+10. if the `monitoring` profile runs: `--profile monitoring up -d` (new or changed monitoring
+    services start), recreates Prometheus and Alertmanager when `deploy/monitoring/` or
+    `deploy/alerts/` changed (they read their files only at start), and waits up to 90 s until
+    Prometheus reports exactly the commit's alert rules. If that fails, the release stays (the
+    site is fine), job status `monitoring_reload` goes to 1 (`JobFailed`) and the exit code is
+    non-zero: recreate Prometheus by hand (`monitoring.md`, step 6),
+11. notes whether the serving artifact was trained by older training code (see below).
+
+Step 10 arrived with the commit that added it: the first release onto that commit still runs
+the older `release.sh`, so do step 6 of `monitoring.md` by hand that once.
 
 If a step after the check fails it prints the last 50 log lines and **rolls back automatically** to the
 previous `TAG`, with its files (pass `--no-rollback` to keep the failed version up for debugging). Exit code is

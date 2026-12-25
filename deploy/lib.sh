@@ -394,6 +394,50 @@ wait_healthy() {
   done
 }
 
+# alert_names: the alert names Prometheus' rules API reports, one per line, sorted (an alerting
+# rule's object has "name" right before "query"; a group's has "file" instead).
+alert_names() {
+  local json
+  json="$(curl -fs --max-time 3 'http://127.0.0.1:9090/api/v1/rules?type=alert')" || return 1
+  { grep -o '"name":"[^"]*","query"' <<<"$json" || true; } | sed 's/^"name":"\(.*\)","query"$/\1/' | sort -u
+}
+
+# refresh_monitoring FROM TO: after a release from commit FROM (empty if unknown) to TO, whose
+# files are checked out, bring a running monitoring profile in line with them (#190). release.sh
+# restarts only caddy, api and model; Prometheus and Alertmanager read their config and rules
+# only when they start, and a checkout replaces those files with new ones, so a running container
+# keeps the old ones. So: `--profile monitoring up -d` (starts new services, recreates changed
+# ones), then recreate Prometheus and Alertmanager when deploy/monitoring/ or deploy/alerts/
+# changed, then wait (RECS_MONITORING_WAIT seconds, default 90) until Prometheus reports exactly
+# the alerts of TO's deploy/alerts/*.yml. Returns non-zero, saying why, if any step fails.
+# Nothing happens if Prometheus is not running (the profile is optional).
+refresh_monitoring() {
+  local from="$1" to="$2" running want got diff deadline
+  running=" $(compose --profile monitoring ps --status running --services 2>/dev/null | tr '\n' ' ') "
+  if [[ "$running" != *" prometheus "* ]]; then
+    log "the monitoring profile is not running: not refreshed"
+    return 0
+  fi
+  compose --profile monitoring up -d || { log "docker compose --profile monitoring up -d failed"; return 1; }
+  if [[ -z "$from" ]] || ! git_repo diff --quiet "$from" "$to" -- deploy/monitoring deploy/alerts; then
+    log "monitoring config or alert rules changed: recreating Prometheus and Alertmanager"
+    compose --profile monitoring up -d --force-recreate --no-deps prometheus alertmanager \
+      || { log "recreating Prometheus and Alertmanager failed"; return 1; }
+  fi
+  want="$(cat "$DEPLOY_DIR"/alerts/*.yml 2>/dev/null | sed -n 's/^ *- alert: *\([A-Za-z0-9_]*\).*/\1/p' | sort -u)"
+  deadline=$((SECONDS + ${RECS_MONITORING_WAIT:-90}))
+  while :; do
+    if got="$(alert_names)"; then
+      diff="$({ diff <(printf '%s\n' "$want") <(printf '%s\n' "$got") || true; } | sed -n 's/^< /missing /p; s/^> /extra /p' | paste -sd' ')"
+      [[ -n "$diff" ]] || { log "Prometheus has this commit's $(grep -c . <<<"$want") alert rules"; return 0; }
+    else
+      diff="no answer from http://127.0.0.1:9090"
+    fi
+    (( SECONDS < deadline )) || { log "Prometheus does not run this commit's alert rules: $diff"; return 1; }
+    sleep 3
+  done
+}
+
 # data_dir: the host data directory, as compose resolves RECS_DATA_DIR (relative to deploy/).
 data_dir() {
   local d="${RECS_DATA_DIR:-$(env_get RECS_DATA_DIR)}"
