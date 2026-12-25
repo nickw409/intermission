@@ -254,6 +254,11 @@ sudo install -o root -g root -m 0755 /tmp/intermission-firewall.new /usr/local/s
 sudo systemctl start intermission-firewall.service
 ```
 
+Those steps update the script only. A change to the units (`deploy/systemd/intermission-firewall.*`
+or the Docker drop-in) needs `host-setup.sh`, which installs them and reloads systemd. The timer
+has run on clock jumps since `OnClockChange` was added to it; check that the host has it with
+`systemctl cat intermission-firewall.timer`.
+
 ## Turning it off
 
 ```bash
