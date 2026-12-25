@@ -4,13 +4,17 @@ Every production change is one image set, tagged with a short git SHA, deployed 
 Commands run from the repo root on the host, as the deploy user (a member of the `docker` group).
 `release.sh` can also be started from an admin account outside that group: when Docker refuses it
 with "permission denied", it re-runs the same command as the deploy user through `sudo -u deploy`
-(asking for your sudo password). Don't start it with `sudo` yourself: as root it reaches Docker
-directly, runs as root and leaves root-owned files (`deploy/.env`, `deploy/history`) that the
-deploy user's jobs can no longer read.
+(asking for your sudo password). Started as root (`sudo deploy/release.sh`), it re-runs itself as
+the deploy user too, so `deploy/.env`, `deploy/history`, the lock and `data/ops/` stay the deploy
+user's files (as root they would be root-owned and mode 0600, and the nightly and backup jobs could
+no longer read them). As root it runs as root only on a host with no deploy user (a dev machine);
+if the deploy user exists but is not in the `docker` group, it refuses rather than run as root:
+add it (`sudo usermod -aG docker deploy`) and run it as that user. `build.sh` does the same.
 
 `sudo` resets the environment, so overrides (`RECS_*`, `RELEASE_LOCK_WAIT`, `DOCKER_HOST`) do not
-reach the re-run; with `DOCKER_HOST` or `DOCKER_CONTEXT` set it stops instead of switching. Pass
-overrides as the deploy user yourself, from the repo root:
+reach the re-run; with `DOCKER_HOST` or `DOCKER_CONTEXT` set it stops instead of switching, and as
+root it also stops on any `RECS_*` override (`sudo RECS_DATA_DIR=... deploy/release.sh`), which
+would otherwise be dropped silently. Pass overrides as the deploy user yourself, from the repo root:
 `sudo -u deploy -H env RELEASE_LOCK_WAIT=600 deploy/release.sh`. `RECS_DEPLOY_USER` names a deploy
 user other than `deploy`; it must exist, be in the `docker` group and not be root.
 

@@ -25,20 +25,51 @@ die() { log "ERROR: $*"; exit 1; }
 # user is neither root nor in the docker group), as opposed to any other Docker or registry error.
 docker_denied() { [[ "$1" == *"permission denied"*[Dd]ocker* ]]; }
 
-# run_as_deploy_user CMD [ARG...]: only root and the docker group can reach the Docker daemon. When
-# this user is refused (an admin account, say), re-run CMD as the deploy user through sudo, so the
-# script works from any admin shell; sudo still asks for the password and applies its own policy.
-# Any other Docker error is left for the real command to report.
+# run_as_deploy_user CMD [ARG...]: the deploy scripts run as the deploy user, whose jobs (nightly,
+# backup) must keep reading deploy/.env, deploy/history and data/ops/. Re-run CMD as that user
+# through sudo in two cases, so the script works from any admin shell:
+#   - started as root (`sudo deploy/release.sh`, #156): root reaches Docker directly, and a root
+#     run leaves root-owned, mode 0600 files the deploy user's jobs cannot read. Root needs no
+#     password. With no deploy user on the host (a dev machine, the integration drill) it runs as
+#     root. If the deploy user exists but is not in the docker group it refuses: the re-run could
+#     not reach Docker, and running as root is the bug this prevents.
+#   - started by a user Docker refuses with "permission denied" (an admin account outside the
+#     docker group, #155); sudo still asks for the password and applies its own policy. Any other
+#     Docker error is left for the real command to report.
+# The re-run is never root (the deploy user must not be uid 0), so it cannot loop.
 #
-# The deploy user is RECS_DEPLOY_USER (default deploy). It must exist, not be root (a root run
-# leaves root-owned files the deploy user's jobs cannot read) and be in the docker group. With
-# DOCKER_HOST or DOCKER_CONTEXT set it stops instead: sudo resets the environment, so the re-run
-# would talk to a different daemon. For the same reason, other overrides do not carry over.
+# The deploy user is RECS_DEPLOY_USER (default deploy). It must exist, not be root and be in the
+# docker group. sudo resets the environment, so overrides do not carry over: with DOCKER_HOST or
+# DOCKER_CONTEXT set it stops instead (the re-run would talk to a different daemon). As root it also
+# stops on any other RECS_* override (`sudo RECS_DATA_DIR=... deploy/release.sh`, the init-data
+# habit): they name files and directories, and the re-run would quietly use the real ones.
 run_as_deploy_user() {
   local out user="${RECS_DEPLOY_USER:-deploy}"
+  [[ "$user" =~ ^[a-z_][a-z0-9_-]*$ ]] || die "RECS_DEPLOY_USER '$user' is not a user name"
+  if [[ "$(id -u)" == 0 ]]; then
+    if ! id -u -- "$user" >/dev/null 2>&1; then
+      # No deploy user: a dev machine or the drill. A named one that is missing is a mistake.
+      [[ -z "${RECS_DEPLOY_USER:-}" ]] || die "running as root, and there is no user $user on this host to re-run as (RECS_DEPLOY_USER)"
+      return 0
+    fi
+    [[ "$(id -u -- "$user")" != 0 ]] || die "RECS_DEPLOY_USER must not be root: run this as the deploy user"
+    [[ " $(id -nG -- "$user") " == *" docker "* ]] \
+      || die "running as root, and $user is not in the docker group: add it (usermod -aG docker $user) and run this as $user; as root it would leave files $user's jobs cannot read"
+    if [[ -n "${DOCKER_HOST:-}" || -n "${DOCKER_CONTEXT:-}" ]]; then
+      die "running as root with DOCKER_HOST/DOCKER_CONTEXT set: run this as $user yourself (sudo -u $user -H env ...)"
+    fi
+    local v overrides=()
+    for v in $(compgen -e); do
+      [[ "$v" == RECS_* && "$v" != RECS_DEPLOY_USER ]] && overrides+=("$v")
+    done
+    if [[ ${#overrides[@]} -gt 0 ]]; then
+      die "running as root with ${overrides[*]} set: sudo -u $user would drop them; run this as $user yourself (sudo -u $user -H env NAME=value ...)"
+    fi
+    log "running as root; re-running as $user (sudo -u $user), so its files stay $user's"
+    exec sudo -u "$user" -H -- "$@"
+  fi
   out="$(docker version --format '{{.Server.Version}}' 2>&1)" && return 0
   docker_denied "$out" || return 0
-  [[ "$user" =~ ^[a-z_][a-z0-9_-]*$ ]] || die "RECS_DEPLOY_USER '$user' is not a user name"
   if [[ "$(id -un)" == "$user" ]]; then
     die "$user cannot reach the Docker daemon (permission denied): add $user to the docker group, then log in again"
   fi

@@ -8,7 +8,8 @@
 #   - check_artifact: exit codes, the old-image skip and fail-closed start errors (compose stubbed)
 #   - .env.example's TAG is lib.sh's TAG_PLACEHOLDER (release.sh reads it as nothing deployed yet)
 #   - run_as_deploy_user: re-runs the command as the deploy user only when Docker refuses with
-#     "permission denied" and that user exists and is not the caller (docker and sudo stubbed)
+#     "permission denied" and that user exists and is not the caller (docker and sudo stubbed);
+#     started as root (sudo deploy/release.sh), re-runs as the deploy user whenever one exists
 #
 #   deploy/tests/test_lib.sh
 # ok/bad always succeed, so `cond && ok || bad` is a safe if-then-else; snippets passed to
@@ -172,7 +173,8 @@ echo "== run_as_deploy_user"
 mkdir -p "$tmp/rbin"
 # Stubs. docker: `docker version` prints $STUB_INFO_OUT on stderr (as Docker does) and exits
 # $STUB_INFO_RC. sudo: prints each argument in brackets, so argument boundaries show. id: the
-# caller is $STUB_ME; only user $STUB_USER exists, with uid $STUB_UID and groups $STUB_GROUPS.
+# caller is $STUB_ME with uid $STUB_MYUID (default 1000, not root); only user $STUB_USER exists,
+# with uid $STUB_UID and groups $STUB_GROUPS.
 cat > "$tmp/rbin/docker" <<'EOF'
 #!/usr/bin/env bash
 [[ -n "${STUB_INFO_OUT:-}" ]] && printf '%s\n' "$STUB_INFO_OUT" >&2
@@ -186,6 +188,7 @@ cat > "$tmp/rbin/id" <<'EOF'
 #!/usr/bin/env bash
 case "$*" in
   -un) echo "${STUB_ME:-admin}" ;;
+  -u) echo "${STUB_MYUID:-1000}" ;;
   "-u -- ${STUB_USER:-deploy}") echo "${STUB_UID:-1001}" ;;
   "-nG -- ${STUB_USER:-deploy}") echo "${STUB_GROUPS:-deploy docker}" ;;
   *) exit 1 ;;
@@ -230,6 +233,77 @@ expect_refused "deploy user outside the docker group: refused" "not in the docke
 expect_refused "DOCKER_HOST set: stops instead of switching daemon" "DOCKER_HOST" DOCKER_HOST=tcp://elsewhere:2375
 expect_refused "DOCKER_CONTEXT set: stops" "DOCKER_CONTEXT" DOCKER_CONTEXT=other
 expect_refused "RECS_DEPLOY_USER not a user name: refused" "not a user name" RECS_DEPLOY_USER=-x
+
+echo "== run_as_deploy_user as root (sudo deploy/release.sh, #156)"
+# Root reaches Docker directly, so Docker's answer is not consulted: the stubbed docker succeeds.
+# Variables of the caller's own environment that the checks look at are dropped first.
+scrub=(-u DOCKER_HOST -u DOCKER_CONTEXT -u RECS_DEPLOY_USER)
+for v in $(compgen -e); do [[ "$v" == RECS_* ]] && scrub+=(-u "$v"); done
+# radr [VAR=value...]: rad, as root.
+radr() {
+  env "${scrub[@]}" PATH="$tmp/rbin:$PATH" STUB_ME=root STUB_MYUID=0 STUB_INFO_RC=0 "$@" \
+    bash -c "source '$here/lib.sh'; run_as_deploy_user /x/deploy/release.sh 'a b' '' --no-rollback; echo continued" 2>&1
+  echo "rc=$?"
+}
+out="$(radr)"
+grep -qxF "$sudo_line" <<<"$out" && ! grep -qx continued <<<"$out" \
+  && ok "root, deploy user in the docker group: re-runs as deploy, arguments intact" || bad "root re-run: $out"
+grep -q "running as root; re-running as deploy" <<<"$out" && ok "root re-run logged" || bad "root re-run not logged: $out"
+out="$(radr STUB_USER=someone-else)"
+grep -qx continued <<<"$out" && grep -qx 'rc=0' <<<"$out" && ! grep -q SUDO <<<"$out" \
+  && ok "root, no deploy user (dev machine, drill): runs as root" || bad "root without deploy user: $out"
+out="$(radr STUB_USER=someone-else RECS_HISTORY_FILE=/x/h)"
+grep -qx continued <<<"$out" && ! grep -q SUDO <<<"$out" \
+  && ok "root, no deploy user, RECS_* overrides: runs as root with them" || bad "root drill overrides: $out"
+# expect_refused_root LABEL PATTERN [VAR=value...]: as root, exits 1 naming PATTERN, never sudo.
+expect_refused_root() {
+  local label="$1" pattern="$2"; shift 2
+  out="$(radr "$@")"
+  grep -qx 'rc=1' <<<"$out" && grep -q -- "$pattern" <<<"$out" && ! grep -q SUDO <<<"$out" \
+    && ! grep -qx continued <<<"$out" && ok "$label" || bad "$label: $out"
+}
+expect_refused_root "root, deploy user outside the docker group: refused, not run as root" \
+  "deploy is not in the docker group" STUB_GROUPS=deploy
+expect_refused_root "root, deploy user with uid 0: refused (no loop)" "must not be root" STUB_UID=0
+expect_refused_root "root, named RECS_DEPLOY_USER missing: refused" "no user ops on this host" \
+  RECS_DEPLOY_USER=ops STUB_USER=deploy
+expect_refused_root "root, RECS_* override would be dropped: refused, names it" "RECS_ENV_FILE" \
+  RECS_ENV_FILE=/x/env
+expect_refused_root "root, DOCKER_HOST set: refused" "DOCKER_HOST" DOCKER_HOST=tcp://elsewhere:2375
+out="$(radr RECS_DEPLOY_USER=ops STUB_USER=ops)"
+grep -qxF "SUDO [-u] [ops] [-H] [--] [/x/deploy/release.sh] [a b] [] [--no-rollback]" <<<"$out" \
+  && ok "root, RECS_DEPLOY_USER=ops: re-runs as ops" || bad "root RECS_DEPLOY_USER: $out"
+# The deploy user itself (Docker reachable): no re-run.
+out="$(rad STUB_ME=deploy STUB_MYUID=1001 STUB_INFO_RC=0)"
+grep -qx continued <<<"$out" && ! grep -q SUDO <<<"$out" && ok "deploy user: runs as is" || bad "deploy user case: $out"
+# release.sh itself, as root: re-runs itself as deploy before touching anything.
+out="$(env "${scrub[@]}" PATH="$tmp/rbin:$PATH" STUB_ME=root STUB_MYUID=0 "$here/release.sh" --no-rollback 'x y' 2>&1)"
+grep -qxF "SUDO [-u] [deploy] [-H] [--] [$here/release.sh] [--no-rollback] [x y]" <<<"$out" \
+  && ok "release.sh as root: re-runs itself as deploy" || bad "release.sh root re-run: $out"
+# No loop: a sudo that really runs the command, as the user it names (the id stub follows
+# STUB_ME/STUB_MYUID). The re-run must reach the command once, as deploy, with its arguments.
+mkdir -p "$tmp/lbin"
+cp "$tmp/rbin/docker" "$tmp/rbin/id" "$tmp/lbin/"
+cat > "$tmp/lbin/sudo" <<'EOF'
+#!/usr/bin/env bash
+echo sudo >> "$STUB_SUDO_LOG"
+[[ "$1 $3 $4" == "-u -H --" ]] || exit 99
+export STUB_ME="$2" STUB_MYUID=1001
+shift 4
+exec "$@"
+EOF
+cat > "$tmp/lbin/target" <<EOF
+#!/usr/bin/env bash
+source '$here/lib.sh'
+run_as_deploy_user "\$0" "\$@"
+printf 'ran as %s:' "\$(id -un)"; printf ' [%s]' "\$@"; echo
+EOF
+chmod +x "$tmp/lbin/sudo" "$tmp/lbin/target"
+: > "$tmp/sudo.log"
+out="$(env "${scrub[@]}" PATH="$tmp/lbin:$PATH" STUB_SUDO_LOG="$tmp/sudo.log" STUB_ME=root STUB_MYUID=0 \
+  timeout 10 "$tmp/lbin/target" 'a b' '' 2>&1)"
+grep -qxF 'ran as deploy: [a b] []' <<<"$out" && [[ "$(wc -l < "$tmp/sudo.log")" -eq 1 ]] \
+  && ok "root re-run: runs once, as deploy, no loop" || bad "loop check: $out (sudo calls: $(wc -l < "$tmp/sudo.log"))"
 
 if [[ $fails -gt 0 ]]; then
   echo "FAIL: $fails lib check(s) failed" >&2
