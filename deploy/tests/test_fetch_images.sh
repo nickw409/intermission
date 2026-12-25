@@ -38,6 +38,8 @@ reg="ghcr.io/nickw409"
 #   STUB_NET_INSPECT_FAIL=1     `docker network inspect` fails, not because the network is missing
 #   STUB_NET_RACE=1             the network is missing, but `docker network create` finds it
 #                               created meanwhile (by another run): inspect then finds it
+#   STUB_DISK_FULL=1            `docker pull` fails on a full disk
+#   STUB_RM_HANG=1              `docker image rm` hangs
 #   STUB_ONLY_PULL_DENIED=1     only `docker pull` is refused by the daemon socket
 #   STUB_NET_OLD_CLI=1          a missing network is reported as older Docker CLIs do
 mkdir -p "$tmp/bin"
@@ -69,6 +71,7 @@ case "$1" in
     ref="${*: -1}"; repo="${ref%:*}"; name="${repo##*/intermission-}"
     [[ -n "${STUB_PULL_DENIED:-}${STUB_ONLY_PULL_DENIED:-}" ]] && denied
     [[ -n "${STUB_PULL_REG_DENIED:-}" ]] && { echo "Error response from daemon: denied: requested access to the resource is denied" >&2; exit 1; }
+    [[ -n "${STUB_DISK_FULL:-}" ]] && { echo "failed to register layer: write /x: no space left on device" >&2; exit 1; }
     is STUB_PULL_FAIL "$ref" && { echo "Error response from daemon: manifest unknown"; exit 1; }
     echo "$name: Pulling from nickw409/intermission-$name"
     is STUB_NO_DIGEST "$ref" || echo "Digest: $(digest_of "$name")"
@@ -78,6 +81,9 @@ case "$1" in
   run)
     ref="${*: -1}"
     is STUB_VERIFY_FAIL "$ref" && { echo "Error: no signatures found" >&2; exit 1; }
+    exit 0 ;;
+  image)
+    [[ "$2" == rm && -n "${STUB_RM_HANG:-}" ]] && sleep 8
     exit 0 ;;
   tag)
     is STUB_TAG_FAIL "$3" && exit 1
@@ -203,6 +209,24 @@ for name in api model backup; do
   grep -q "REFUSED .*intermission-$name@" <<<"$out" && ok "$name: refusal logged" || bad "$name: no refusal: $out"
   removed api "$name" && ok "$name: pulled references removed" || bad "$name: pulled refs left"
 done
+
+# release.sh's time limit may stop the script while it cleans up after a refusal: the mark it reads
+# (lib.sh obtain_images) must be there by then.
+rm -f "$tmp/refused"
+: > "$tmp/log"
+env PATH="$tmp/bin:$PATH" STUB_LOG="$tmp/log" STUB_VERIFY_FAIL=api STUB_RM_HANG=1 INTERMISSION_REFUSED_FILE="$tmp/refused" \
+  timeout 3 "$here/fetch-images.sh" "$full" >/dev/null 2>&1 </dev/null; rc=$?
+[[ $rc -eq 124 && -s "$tmp/refused" ]] && ok "refusal marked before the cleanup" || bad "rc=$rc, mark: $(cat "$tmp/refused" 2>&1)"
+rm -f "$tmp/refused"
+run_fetch INTERMISSION_REFUSED_FILE="$tmp/refused"
+[[ $rc -eq 0 && ! -s "$tmp/refused" ]] && ok "no mark on a good fetch" || bad "rc=$rc, marked"
+
+run_fetch STUB_VERIFY_FAIL=api INTERMISSION_REFUSED_FILE="$tmp/no-such-dir/refused"
+[[ $rc -eq 3 ]] && ok "mark cannot be written: still exit 3" || bad "exit $rc: $out"
+
+echo "== full disk: an error (exit 1), not 'not published'"
+run_fetch STUB_DISK_FULL=1
+[[ $rc -eq 1 ]] && grep -q 'disk is full' <<<"$out" && ok "exit 1, says why" || bad "exit $rc: $out"
 
 echo "== missing image: not available (exit 2), never verified"
 run_fetch STUB_PULL_FAIL=web

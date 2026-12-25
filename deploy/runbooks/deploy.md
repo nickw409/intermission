@@ -124,6 +124,32 @@ If a step after the check fails it prints the last 50 log lines and **rolls back
 previous `TAG`, with its files (pass `--no-rollback` to keep the failed version up for debugging). Exit code is
 non-zero either way. Re-running the same SHA is safe: it just re-checks it.
 
+Exit codes:
+
+| `release.sh` exit | Meaning | What to do |
+|---|---|---|
+| 0 | Deployed, or the running SHA re-checked | Nothing |
+| 75 | Probably temporary, nothing changed: another operation holds the lock, or fetching the images took too long. With no SHA also: GitHub or the registry could not be reached (with a SHA, a commit or image set it cannot get is exit 1) | Run it again later; if it keeps happening, read the log |
+| anything else (normally 1) | Refused before any change; or failed after it (the log says whether it rolled back); or deployed, but monitoring was not refreshed | Read the log |
+
+Steps that could hang have time limits, in seconds. Past its limit a step is stopped and counts as
+failed, so after the switch it rolls back. To change one, set the variable in the environment
+(`deploy/.env` is not read for these):
+
+| Step | Limit | Variable |
+|---|---|---|
+| Fetching and verifying the images (exit 75, no local build) | 1800 | `RECS_FETCH_TIMEOUT` |
+| Each run of the artifact check (normally about 2 s) | 120 | `RECS_CHECK_TIMEOUT` |
+| `docker compose up` of caddy, api and model | 300 | `RECS_UP_TIMEOUT` |
+| `/healthz` answering through Caddy | 120 | none |
+| `smoke.sh` | 180 | `RECS_SMOKE_TIMEOUT` |
+| Each of the two monitoring `up`s (a failure leaves the release in place) | 600 | `RECS_UP_TIMEOUT` |
+| Monitoring running the commit's rules | 180 | `RECS_MONITORING_WAIT` |
+| `git fetch`, and each short Docker call (`ps`, `inspect`, `logs`, `rm`) | 120 | `RECS_QUICK_TIMEOUT` |
+
+Don't wrap `release.sh` itself in `timeout`: killed after the switch, it cannot roll back. A local
+build (`build.sh`) has no limit.
+
 Database migrations run automatically when recs-api starts and must work with both the old
 and new recs-api (add columns, never rename or drop in the same release; spec "Build and
 deploy"). recs-api takes its own backup before migrating.
@@ -152,7 +178,7 @@ handled by kind:
 
 | `fetch-images.sh` exit | Meaning | `release.sh` |
 |---|---|---|
-| 1, error | No permission to reach the Docker daemon (not the deploy user, or not in the `docker` group), an unknown commit, or another unexpected failure | **Stops**, no local build |
+| 1, error | No permission to reach the Docker daemon (not the deploy user, or not in the `docker` group), a full disk, an unknown commit, or another unexpected failure | **Stops**, no local build |
 | 2, not available | Not published (yet), a package not public, the pull output had no single digest, or no network | Builds locally with `build.sh`; with the host firewall loaded, **stops** instead (below) |
 | 3, **REFUSED** | Published images that fail verification: unsigned, another signer or commit, tampered | **Stops** before any change, writes `image_verify` status 1, which fires **ImageVerifyRefused** (`page`) |
 
