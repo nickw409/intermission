@@ -45,8 +45,8 @@ import (
 // answers 5xx. A TMDB answer with nothing usable is treated like "no
 // details" (remembered for negativeTTL, never written to disk). Failures
 // are remembered and cached by browsers exactly as for posters (busyTTL
-// for a TMDB 429 or 5xx, no-store when our own budget ran out; see
-// failureCacheControl).
+// for a TMDB 429 or 5xx, doubling for each in a row; no-store when our own
+// budget ran out or TMDB's 429 pause is on; see failureCacheControl).
 
 // Limits on details.
 const (
@@ -171,6 +171,7 @@ func (h *handler) fetchDetailsAndRecord(ctx context.Context, id int64) ([]byte, 
 		h.noteFailure(ctx, "details", id, err, h.detailsNegative)
 		return nil, err
 	}
+	h.detailsNegative.forget(id) // ends any busy streak
 	b, err := json.Marshal(cachedDetails{FetchedAt: h.now().Unix(), Details: d})
 	if err != nil {
 		return nil, err
@@ -195,7 +196,7 @@ func (h *handler) fetchDetails(ctx context.Context, id int64) (MovieDetails, err
 	if m.TMDBID == nil || *m.TMDBID <= 0 {
 		return MovieDetails{}, errNoDetails
 	}
-	if allowed, _ := h.limiter.Allow(); !allowed {
+	if !h.allowUpstream() {
 		return MovieDetails{}, errLimited
 	}
 	ctx, cancel := context.WithTimeout(ctx, h.timeout)

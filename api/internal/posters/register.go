@@ -29,13 +29,15 @@ import (
 //  1. The movie ID is parsed (digits only) and the disk cache checked.
 //     IDs in the short-lived negative cache (no poster to be had: unknown
 //     movie, no TMDB id, no TMDB poster, a failed fetch; 10 minutes, or
-//     30 seconds after a busy TMDB) stop here too.
+//     30 seconds after a busy TMDB, doubling for each busy answer in a
+//     row up to 10 minutes) stop here too.
 //  2. A token is taken from a global lookup limiter, then the TMDB ID comes
 //     from the movie cache (moviecache; recs-model fills misses). The
 //     limiter comes first so a loop over random IDs can't turn into a flood
 //     of recs-model calls.
 //  3. One token is taken from a global upstream limiter, so a crawler can't
-//     drain the TMDB quota or churn the disk cache.
+//     drain the TMDB quota or churn the disk cache. After a TMDB 429 no
+//     token is given for a while (Retry-After, at most a minute; pause.go).
 //  4. TMDB's API gives the poster path for the movie; the path must look
 //     like "/<letters, digits, _ or ->.jpg".
 //  5. The w342 image is fetched from TMDB's image host, size-capped and
@@ -78,7 +80,9 @@ var LookupLimit = ratelimit.Config{Every: 25 * time.Millisecond, Burst: 100}
 // many such movies at most. A movie whose fetch met a busy TMDB (429 or
 // 5xx) is remembered only for busyTTL: long enough that a client looping on
 // it can't hammer TMDB, short enough that the poster shows up soon after
-// TMDB recovers.
+// TMDB recovers. Each further busy answer in a row doubles that, up to
+// negativeTTL, so a movie TMDB keeps failing on isn't retried every
+// busyTTL forever; a success starts it over.
 const (
 	negativeTTL     = 10 * time.Minute
 	busyTTL         = 30 * time.Second
@@ -89,7 +93,8 @@ const (
 // no longer than the server would: maxAgeFailure for a lasting answer ("no
 // poster"), maxAgeTransient for a timeout, a busy TMDB, a failed movie
 // lookup or a fetch that panicked, and no-store when one of our own global
-// budgets (lookup or upstream) was spent.
+// budgets (lookup or upstream) was spent or TMDB requests are paused after
+// a 429 (pause.go).
 const (
 	maxAgeFailure   = 300 // seconds
 	maxAgeTransient = 30  // seconds
@@ -178,7 +183,8 @@ type handler struct {
 	cache     *diskCache
 	negative  *negCache
 	flights   flightGroup
-	now       func() time.Time // details cache age; default time.Now
+	now       func() time.Time // details cache age and the pause; default time.Now
+	pause     upstreamPause    // after a TMDB 429 (pause.go)
 
 	details         *diskCache // cleaned MovieDetails JSON
 	detailsNegative *negCache
@@ -292,6 +298,7 @@ func (h *handler) fetchAndRecord(ctx context.Context, id int64) ([]byte, error) 
 		h.noteFailure(ctx, "posters", id, err, h.negative)
 		return nil, err
 	}
+	h.negative.forget(id) // ends any busy streak
 	h.cache.put(id, img)
 	return img, nil
 }
@@ -309,10 +316,11 @@ func (h *handler) noteFailure(ctx context.Context, what string, id int64, err er
 		// Defensive: ctx is detached (WithoutCancel), but a cancellation
 		// must never be remembered as "nothing to fetch".
 	case isBusy(err):
-		// TMDB rate limits us or is failing: remembered briefly.
-		neg.addFor(id, busyTTL)
+		// TMDB rate limits us or is failing: remembered briefly, then
+		// longer each time in a row (busyTTL doubling, up to negativeTTL).
+		wait := neg.addBusy(id, busyTTL)
 		h.logger.WarnContext(ctx, what+": TMDB unavailable", "request_id", reqid.FromContext(ctx),
-			"movie_id", id, "err", h.scrub(err))
+			"movie_id", id, "retry_seconds", int(wait/time.Second), "err", h.scrub(err))
 	case errors.Is(err, context.DeadlineExceeded) || isTimeout(err):
 		// TMDB was slow: worth retrying soon, so logged but not
 		// negatively cached (the upstream limiter bounds retries).
@@ -392,10 +400,11 @@ func (g *flightGroup) do(id int64, fn func() ([]byte, error)) *flight {
 
 // Outcomes of fetch other than success. errNoPoster (no TMDB id, unknown
 // movie, no poster) is remembered in the negative cache and not logged;
-// errLimited is neither; a transient error (the movie lookup itself
-// failed, e.g. recs-model down) is logged but not remembered; a busy TMDB
-// (isBusy) is logged and remembered for busyTTL; any other error (a lasting
-// TMDB failure) is logged and remembered for negativeTTL.
+// errLimited (our budget, or the pause after a TMDB 429) is neither; a
+// transient error (the movie lookup itself failed, e.g. recs-model down) is
+// logged but not remembered; a busy TMDB (isBusy) is logged and remembered
+// for busyTTL, doubling for each in a row (negCache.addBusy); any other
+// error (a lasting TMDB failure) is logged and remembered for negativeTTL.
 var (
 	errNoPoster = errors.New("no poster")
 	errLimited  = errors.New("rate limited")
@@ -427,7 +436,7 @@ func (h *handler) fetch(ctx context.Context, id int64) ([]byte, error) {
 	if m.TMDBID == nil || *m.TMDBID <= 0 {
 		return nil, errNoPoster
 	}
-	if allowed, _ := h.limiter.Allow(); !allowed {
+	if !h.allowUpstream() {
 		return nil, errLimited
 	}
 	ctx, cancel := context.WithTimeout(ctx, h.timeout)
@@ -473,6 +482,11 @@ func (h *handler) get(ctx context.Context, u *url.URL, limit int64, accept strin
 	if !h.allowedHost(u) {
 		return nil, errors.New("host not allowed")
 	}
+	// A 429 elsewhere may have paused TMDB since this fetch took its token
+	// (between the API call and the image, say).
+	if h.pause.active(h.now()) {
+		return nil, errLimited
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
 		return nil, errors.New("building request failed")
@@ -492,6 +506,9 @@ func (h *handler) get(ctx context.Context, u *url.URL, limit int64, accept strin
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+		if resp.StatusCode == http.StatusTooManyRequests {
+			h.pauseUpstream(ctx, parseRetryAfter(resp.Header.Get("Retry-After"), h.now()))
+		}
 		return nil, statusError{resp.StatusCode}
 	}
 	if resp.ContentLength > limit {
