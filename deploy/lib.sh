@@ -446,11 +446,12 @@ wait_healthy() {
   done
 }
 
-# alert_names: the alert names Prometheus' rules API reports, one per line, sorted (an alerting
-# rule's object has "name" right before "query"; a group's has "file" instead).
+# alert_names ORIGIN: the alert names the rules API of the Prometheus at ORIGIN
+# (http://host:port) reports, one per line, sorted (an alerting rule's object has "name" right
+# before "query"; a group's has "file" instead).
 alert_names() {
   local json
-  json="$(curl -q -fs --noproxy '*' --max-time 3 'http://127.0.0.1:9090/api/v1/rules?type=alert')" || return 1
+  json="$(curl -q -fs --noproxy '*' --max-time 3 "$1/api/v1/rules?type=alert")" || return 1
   { grep -o '"name":"[^"]*","query"' <<<"$json" || true; } | sed 's/^"name":"\(.*\)","query"$/\1/' | sort -u
 }
 
@@ -461,6 +462,47 @@ rule_file_alerts() {
     | sed -nE 's/^[[:space:]]*-[[:space:]]+alert:[[:space:]]+([A-Za-z_][A-Za-z0-9_]*)[[:space:]]*$/\1/p' | sort -u
 }
 
+# monitoring_id SERVICE: the id of SERVICE's container in the monitoring profile, in any state;
+# nothing if there is none. Fails, saying why, if compose fails, lists more than one (a leftover,
+# say from an interrupted recreate or a scale-up: `rm -sf SERVICE`, then `up -d`, leaves one; the
+# data is in a named volume, which rm keeps), or prints something that is not an id.
+monitoring_id() {
+  local ids
+  ids="$(compose --profile monitoring ps -a -q "$1")" || { log "docker compose ps -q $1 failed"; return 1; }
+  if [[ "$ids" == *$'\n'* ]]; then
+    log "more than one $1 container: $(tr '\n' ' ' <<<"$ids" | tr -cd '0-9a-f '); remove them with \`docker compose --profile monitoring rm -sf $1\`, then run \`docker compose --profile monitoring up -d\`"
+    return 1
+  fi
+  [[ -z "$ids" || "$ids" =~ ^[0-9a-f]{12,64}$ ]] || { log "docker compose ps -q $1 printed no container id"; return 1; }
+  printf '%s\n' "$ids"
+}
+
+# container_addr ID NETWORK: the IPv4 address container ID has on its compose project's network
+# NETWORK (the network named exactly <project>_NETWORK, the project read from the container's
+# com.docker.compose.project label, which is how compose found it), if the container is running.
+# Otherwise prints why and exits 1. The check talks to that address, not to a published loopback
+# port: a container's address on a Docker bridge belongs to that container alone, so the answers
+# come from it.
+container_addr() {
+  local line status project rest kv want addr="" found=0
+  line="$(docker inspect --type container \
+    -f '{{.State.Status}} {{index .Config.Labels "com.docker.compose.project"}}{{range $k, $v := .NetworkSettings.Networks}} {{$k}}={{$v.IPAddress}}{{end}}' "$1" 2>/dev/null)" \
+    || { echo "cannot be inspected (gone?)"; return 1; }
+  read -r status project rest <<<"$line"
+  [[ "$status" == running ]] || { echo "is not running (status ${status:-unknown})"; return 1; }
+  [[ "$project" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || { echo "has no compose project label"; return 1; }
+  want="${project}_$2"
+  for kv in $rest; do
+    if [[ "${kv%%=*}" == "$want" ]]; then
+      found=$((found + 1))
+      addr="${kv#*=}"
+    fi
+  done
+  ((found <= 1)) || { echo "is on network $want more than once"; return 1; }
+  [[ "$addr" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || { echo "has no IPv4 address on network $want"; return 1; }
+  printf '%s\n' "$addr"
+}
+
 # refresh_monitoring: after a successful release, whose files are checked out, bring a running
 # monitoring profile in line with them (#190). release.sh restarts only caddy, api and model;
 # Prometheus and Alertmanager read their config and rules only when they start, and a checkout
@@ -469,11 +511,15 @@ rule_file_alerts() {
 # every release recreates both: `--profile monitoring up -d` (starts new services, recreates
 # changed ones), then `--force-recreate prometheus alertmanager`, then wait
 # (RECS_MONITORING_WAIT seconds, default 180) until both run, Alertmanager is ready and
-# Prometheus reports exactly the alerts of deploy/alerts/*.yml. Returns non-zero, saying why, if
-# any step fails. Nothing happens if Prometheus is neither running nor restarting (the profile is
-# optional; a stopped one was stopped on purpose).
+# Prometheus reports exactly the alerts of deploy/alerts/*.yml. The containers must be new ones
+# (ids other than before the recreate), and the answers must come from them: each is asked at
+# its own address on its compose network (Prometheus on `monitoring`, Alertmanager on
+# `alerts`), never through the loopback ports. Returns non-zero, saying why, if any step fails.
+# Nothing happens if Prometheus is neither running nor restarting (the profile is optional; a
+# stopped one was stopped on purpose).
 refresh_monitoring() {
-  local wait="${RECS_MONITORING_WAIT:-180}" present running want got diff deadline
+  local wait="${RECS_MONITORING_WAIT:-180}" present want got diff deadline
+  local old_prom old_am prom_id am_id prom_addr am_addr
   [[ "$wait" =~ ^[0-9]+$ ]] || { log "RECS_MONITORING_WAIT must be a number of seconds, not '$wait'"; return 1; }
   present="$(compose --profile monitoring ps --status running --status restarting --services)" \
     || { log "docker compose --profile monitoring ps failed: monitoring not refreshed"; return 1; }
@@ -481,20 +527,34 @@ refresh_monitoring() {
     log "the monitoring profile is not running: not refreshed"
     return 0
   fi
+  if ! old_prom="$(monitoring_id prometheus)" || ! old_am="$(monitoring_id alertmanager)"; then
+    log "cannot tell which Prometheus and Alertmanager containers run: monitoring not refreshed"
+    return 1
+  fi
   log "recreating Prometheus and Alertmanager with this commit's config and rules"
   compose --profile monitoring up -d || { log "docker compose --profile monitoring up -d failed"; return 1; }
   compose --profile monitoring up -d --force-recreate --no-deps prometheus alertmanager \
     || { log "recreating Prometheus and Alertmanager failed"; return 1; }
+  if ! prom_id="$(monitoring_id prometheus)" || ! am_id="$(monitoring_id alertmanager)" \
+    || [[ -z "$prom_id" || -z "$am_id" ]]; then
+    log "no Prometheus or Alertmanager container after the recreate"
+    return 1
+  fi
+  if [[ "$prom_id" == "$old_prom" || "$am_id" == "$old_am" ]]; then
+    log "Prometheus and Alertmanager were not recreated (same containers as before)"
+    return 1
+  fi
   want="$(rule_file_alerts "$DEPLOY_DIR/alerts")"
   deadline=$((SECONDS + wait))
   while :; do
-    running=" $(compose --profile monitoring ps --status running --services 2>/dev/null | tr '\n' ' ') "
-    if [[ "$running" != *" prometheus "* || "$running" != *" alertmanager "* ]]; then
-      diff="Prometheus and Alertmanager are not both running"
-    elif ! curl -q -fs --noproxy '*' -o /dev/null --max-time 3 'http://127.0.0.1:9093/-/ready'; then
-      diff="Alertmanager is not ready (http://127.0.0.1:9093/-/ready)"
-    elif ! got="$(alert_names)"; then
-      diff="no answer from http://127.0.0.1:9090"
+    if ! prom_addr="$(container_addr "$prom_id" monitoring)"; then
+      diff="Prometheus and Alertmanager are not both running: Prometheus container ${prom_id:0:12} $prom_addr"
+    elif ! am_addr="$(container_addr "$am_id" alerts)"; then
+      diff="Prometheus and Alertmanager are not both running: Alertmanager container ${am_id:0:12} $am_addr"
+    elif ! curl -q -fs --noproxy '*' -o /dev/null --max-time 3 "http://$am_addr:9093/-/ready"; then
+      diff="Alertmanager is not ready (container ${am_id:0:12} at $am_addr)"
+    elif ! got="$(alert_names "http://$prom_addr:9090")"; then
+      diff="no answer from Prometheus (container ${prom_id:0:12} at $prom_addr)"
     else
       diff="$({ diff <(printf '%s\n' "$want") <(printf '%s\n' "$got") || true; } \
         | sed -n 's/^< /missing /p; s/^> /extra /p' | paste -sd' ' | tr -cd '[:alnum:]_ :-')"

@@ -107,7 +107,10 @@ host firewall").
     Alertmanager, on every release (they read their files only at start, and whether a running
     one has the files of the previous release cannot be known), and waits up to 180 s
     (`RECS_MONITORING_WAIT`) until both run, Alertmanager is ready and Prometheus reports
-    exactly the commit's alert rules. If that fails, the release stays (the site is fine), job
+    exactly the commit's alert rules. Both must be new containers (other ids than before), and
+    the check asks each one at its own address on its compose network (Prometheus on
+    `monitoring`, Alertmanager on `alerts`), not through the loopback ports, so the answers
+    come from the recreated containers. If that fails, the release stays (the site is fine), job
     status `monitoring_reload` goes to 1 and the exit code is non-zero: recreate them by hand
     (`monitoring.md`, step 6). `JobFailed` reports it only if Prometheus and Alertmanager run
     and Prometheus has the rules of this commit or later; the exit code always does. A stopped

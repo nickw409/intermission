@@ -88,7 +88,9 @@ a="${A:0:7}" b="${B:0:7}"
 
 # ---- stubs ---------------------------------------------------------------------------------
 # docker: every image is present; `compose up` logs the compose file it would use; containers
-# run the TAG the env file names; recs-model --check accepts the artifact (trained at A).
+# run the TAG the env file names; recs-model --check accepts the artifact (trained at A). The
+# monitoring containers get new ids on every --force-recreate and are running, each with an
+# address on its compose network.
 mkdir -p "$tmp/bin"
 cat > "$tmp/bin/docker" <<'EOF'
 #!/usr/bin/env bash
@@ -97,6 +99,7 @@ echo "$*" >> "$STUB_LOG.docker"
 case "$1 ${2:-}" in
   "image inspect") exit 0 ;;
   "inspect --format") echo "intermission-x:$(tag)"; exit 0 ;;
+  "inspect --type") echo "running intermission intermission_monitoring=172.32.0.2 intermission_alerts=172.33.0.2"; exit 0 ;;
 esac
 [[ "$1" == compose ]] || exit 0
 a=" $* "
@@ -104,7 +107,10 @@ case "$a" in
   *" ps "*" --services "*)
     [[ -n "${STUB_MON:-}" && "$a" == *" --profile monitoring "* ]] && printf '%s\n' prometheus alertmanager
     exit 0 ;;
-  *" --profile monitoring up -d "*) [[ -z "${STUB_MON_UP_FAIL:-}" ]] || exit 1 ;;
+  *" --profile monitoring ps -a -q "*) printf '%064x\n' "$(cat "$STUB_LOG.recreated" 2>/dev/null || echo 0)" ;;
+  *" --profile monitoring up -d "*)
+    [[ -z "${STUB_MON_UP_FAIL:-}" ]] || exit 1
+    [[ "$a" != *" --force-recreate "* ]] || echo $(( $(cat "$STUB_LOG.recreated" 2>/dev/null || echo 0) + 1 )) > "$STUB_LOG.recreated" ;;
   *" up -d "*) echo "up $(tag) $(cat "$STUB_REPO/deploy/compose.yaml") head=$(git -C "$STUB_REPO" rev-parse --short=7 HEAD)" >> "$STUB_LOG" ;;
   *" ps -q "*) echo "cid" ;;
   *" model-check --help "*) echo "usage: recs-model --check" ;;
