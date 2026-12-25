@@ -13,6 +13,15 @@
 # capabilities dropped, no-new-privileges, memory and PID limits, rotated logs. The only port
 # published on the host is caddy's, on loopback (127.0.0.1:8080) for Tailscale Funnel.
 #
+# Images: the project's own are intermission-<name>:${TAG}; every other image is pinned by
+# digest (@sha256:...). Files and directories from the checkout are bound with the long syntax
+# and `bind: { create_host_path: false }`: if one is missing, the container fails to start
+# instead of Docker creating a root-owned directory in its place, which would break the next
+# `git checkout` that brings the file back. Our images are never pulled (pull_policy: never):
+# release.sh obtains them first (verified from GHCR by fetch-images.sh, or built by build.sh),
+# and a registry lookup of a bare intermission-* name would go to Docker Hub. All of this is
+# checked by deploy/tests/check_compose.py.
+#
 # UIDs/GIDs (fixed; deploy/init-data.sh creates the host directories with matching owners):
 #   10000 recs group (model socket)   10001 recs-api / recs-backup   10002 recs-model
 #   10003 recs-train                  10004 caddy                      10005 alertmanager
@@ -42,6 +51,7 @@ services:
   caddy:
     <<: *hardening
     image: intermission-web:${TAG:?set TAG in deploy/.env (deploy/release.sh does this)}
+    pull_policy: never
     user: "10004:10004"
     ports:
       - "127.0.0.1:${RECS_HTTP_PORT:-8080}:8080"
@@ -55,6 +65,7 @@ services:
   api:
     <<: *hardening
     image: intermission-api:${TAG:?set TAG in deploy/.env}
+    pull_policy: never
     command: ["serve"]
     user: "10001:10001"
     group_add: ["10000"] # recs: may connect to the model socket
@@ -95,6 +106,7 @@ services:
   model:
     <<: *hardening
     image: intermission-model:${TAG:?set TAG in deploy/.env}
+    pull_policy: never
     command: ["--socket", "/run/recs/model.sock", "--artifacts", "/srv/data/artifacts"]
     user: "10002:10000" # primary group recs, so the 0660 socket is reachable by recs-api
     # recs-model only speaks over the Unix socket: no network at all.
@@ -119,6 +131,7 @@ services:
     <<: *job
     profiles: [check]
     image: intermission-model:${TAG:?set TAG in deploy/.env}
+    pull_policy: never
     user: "10002:10000"
     command: ["--check", "--artifacts", "/srv/data/artifacts"]
     volumes:
@@ -135,6 +148,7 @@ services:
     <<: *job
     profiles: [jobs]
     image: intermission-train:${TAG:?set TAG in deploy/.env}
+    pull_policy: never
     user: "10003:10003"
     environment:
       OMP_NUM_THREADS: ${TRAIN_OMP_THREADS:-4}
@@ -165,6 +179,7 @@ services:
     <<: *job
     profiles: [jobs]
     image: intermission-backup:${TAG:?set TAG in deploy/.env}
+    pull_policy: never
     user: "10001:10001"
     command: ["backup", "--db", "/srv/data/db/app.db", "--dir", "/srv/data/backups"]
     volumes:
@@ -190,11 +205,20 @@ services:
     ports:
       - "127.0.0.1:9090:9090"
     volumes:
-      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
-      - ./alerts:/etc/prometheus/alerts:ro
+      - type: bind
+        source: ./monitoring/prometheus.yml
+        target: /etc/prometheus/prometheus.yml
+        read_only: true
+        bind: { create_host_path: false }
+      - type: bind
+        source: ./alerts
+        target: /etc/prometheus/alerts
+        read_only: true
+        bind: { create_host_path: false }
       - prometheus-data:/prometheus
     # backend: scrape recs-api. metrics (internal): node-exporter, Alertmanager and Grafana.
-    # monitoring: plain bridge, only so the loopback port can be published.
+    # monitoring: plain bridge for the loopback port, and the network on which release.sh's
+    # post-release check (lib.sh refresh_monitoring) reaches this container by its address.
     networks: [backend, metrics, monitoring]
     mem_limit: 1g
     pids_limit: 256
@@ -220,13 +244,18 @@ services:
     ports:
       - "127.0.0.1:9093:9093"
     volumes:
-      - ./monitoring/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - type: bind
+        source: ./monitoring/alertmanager.yml
+        target: /etc/alertmanager/alertmanager.yml
+        read_only: true
+        bind: { create_host_path: false }
       - ${RECS_DATA_DIR:-../data}/ops/alerting:/etc/alertmanager/secrets:ro
       - alertmanager-data:/alertmanager
     # Public resolvers, like recs-api: the host firewall keeps containers off the LAN's.
     dns: [9.9.9.9, 149.112.112.112]
-    # metrics (internal): Prometheus sends alerts here. alerts: the way out, and the loopback
-    # port. Never backend or egress, so recs-api cannot reach this API to silence alerts.
+    # metrics (internal): Prometheus sends alerts here. alerts: the way out, the loopback port,
+    # and the network on which release.sh's post-release check reaches this container by its
+    # address. Never backend or egress, so recs-api cannot reach this API to silence alerts.
     networks: [metrics, alerts]
     mem_limit: 128m
     pids_limit: 64
@@ -247,7 +276,11 @@ services:
     ports:
       - "127.0.0.1:3000:3000"
     volumes:
-      - ./monitoring/grafana-datasource.yml:/etc/grafana/provisioning/datasources/prometheus.yml:ro
+      - type: bind
+        source: ./monitoring/grafana-datasource.yml
+        target: /etc/grafana/provisioning/datasources/prometheus.yml
+        read_only: true
+        bind: { create_host_path: false }
       - grafana-data:/var/lib/grafana
     tmpfs:
       - /tmp:size=32m,mode=1777
@@ -317,13 +350,16 @@ networks:
       com.docker.network.bridge.name: ${RECS_EGRESS_BRIDGE:-}
   # Alertmanager's way out (ntfy.sh, Healthchecks.io: HTTPS only). Like egress, deploy/.env names
   # its bridge on the production host (RECS_ALERT_BRIDGE=br-intm-alerts), and the host firewall
-  # lets this bridge out too (RECS_FW_ALERT_BRIDGE).
+  # lets this bridge out too (RECS_FW_ALERT_BRIDGE). Not internal: the post-release check also
+  # reaches Alertmanager here by its container address (see monitoring below).
   alerts:
     driver_opts:
       com.docker.network.bridge.name: ${RECS_ALERT_BRIDGE:-}
   # Monitoring traffic (Prometheus <-> node-exporter and Alertmanager, Grafana -> Prometheus).
   metrics:
     internal: true
-  # Plain bridge used only to publish Prometheus' and Grafana's loopback ports, which Docker
-  # cannot do from internal-only networks.
+  # Plain bridge that publishes Prometheus' and Grafana's loopback ports, which Docker cannot
+  # do from internal-only networks. release.sh's post-release check (lib.sh refresh_monitoring)
+  # also reaches Prometheus here by its container address, and Alertmanager the same way on
+  # alerts: both must stay non-internal plain bridges with those services on them.
   monitoring: {}

@@ -18,6 +18,9 @@
 #   - a checkout that fails: B never starts, and TAG is not written
 #   - re-deploying the running commit leaves HEAD alone; RECS_RELEASE_CHECKOUT=off never moves it
 #   - untracked files in the checkout survive a deploy
+#   - a release that succeeds refreshes a running monitoring profile (after caddy, api and model);
+#     one that fails, or with monitoring not running, does not; a failed refresh exits non-zero
+#     but keeps the release (no rollback) and records job status monitoring_reload
 #
 #   deploy/tests/test_release_checkout.sh
 # ok/bad always succeed, so `cond && ok || bad` is a safe if-then-else.
@@ -85,7 +88,9 @@ a="${A:0:7}" b="${B:0:7}"
 
 # ---- stubs ---------------------------------------------------------------------------------
 # docker: every image is present; `compose up` logs the compose file it would use; containers
-# run the TAG the env file names; recs-model --check accepts the artifact (trained at A).
+# run the TAG the env file names; recs-model --check accepts the artifact (trained at A). The
+# monitoring containers get new ids on every --force-recreate and are running, each with an
+# address on its compose network.
 mkdir -p "$tmp/bin"
 cat > "$tmp/bin/docker" <<'EOF'
 #!/usr/bin/env bash
@@ -94,10 +99,18 @@ echo "$*" >> "$STUB_LOG.docker"
 case "$1 ${2:-}" in
   "image inspect") exit 0 ;;
   "inspect --format") echo "intermission-x:$(tag)"; exit 0 ;;
+  "inspect --type") echo "running intermission intermission_monitoring=172.32.0.2 intermission_alerts=172.33.0.2"; exit 0 ;;
 esac
 [[ "$1" == compose ]] || exit 0
 a=" $* "
 case "$a" in
+  *" ps "*" --services "*)
+    [[ -n "${STUB_MON:-}" && "$a" == *" --profile monitoring "* ]] && printf '%s\n' prometheus alertmanager
+    exit 0 ;;
+  *" --profile monitoring ps -a -q "*) printf '%064x\n' "$(cat "$STUB_LOG.recreated" 2>/dev/null || echo 0)" ;;
+  *" --profile monitoring up -d "*)
+    [[ -z "${STUB_MON_UP_FAIL:-}" ]] || exit 1
+    [[ "$a" != *" --force-recreate "* ]] || echo $(( $(cat "$STUB_LOG.recreated" 2>/dev/null || echo 0) + 1 )) > "$STUB_LOG.recreated" ;;
   *" up -d "*) echo "up $(tag) $(cat "$STUB_REPO/deploy/compose.yaml") head=$(git -C "$STUB_REPO" rev-parse --short=7 HEAD)" >> "$STUB_LOG" ;;
   *" ps -q "*) echo "cid" ;;
   *" model-check --help "*) echo "usage: recs-model --check" ;;
@@ -369,6 +382,32 @@ host
 sed -i "s/^TAG=.*/TAG=0000000/" "$tmp/env"
 rel "$B"
 [[ $rc -eq 0 && "$(head_)" == "$B" && "$(tag_)" == "$b" ]] && ok "deployed B" || bad "rc=$rc head=$(head_) TAG=$(tag_): $out"
+
+echo "== monitoring: refreshed after a successful release only"
+host
+rel "$B"
+[[ $rc -eq 0 ]] && ! grep -q -- '--profile monitoring up' "$tmp/log.docker" && ok "not running: left alone" || bad "rc=$rc docker: $(cat "$tmp/log.docker")"
+host
+rel "$B" -- STUB_MON=1
+[[ $rc -eq 0 ]] && ok "running: exit 0" || bad "exit $rc: $out"
+core="$(grep -n ' up -d caddy api model' "$tmp/log.docker" | tail -n 1 | cut -d: -f1)"
+mon="$(grep -n -- '--profile monitoring up -d' "$tmp/log.docker" | head -n 1 | cut -d: -f1)"
+[[ -n "$core" && -n "$mon" && "$mon" -gt "$core" ]] && ok "profile up after caddy, api and model" || bad "order: core=${core:-none} monitoring=${mon:-none}"
+host
+rel "$B" -- STUB_MON=1 STUB_SMOKE_FAIL="$b"
+[[ $rc -ne 0 ]] && ! grep -q -- '--profile monitoring up' "$tmp/log.docker" && ok "failed release: not refreshed" || bad "rc=$rc docker: $(cat "$tmp/log.docker")"
+host
+rel "$B" -- STUB_MON=1 STUB_MON_UP_FAIL=1
+[[ $rc -ne 0 ]] && ok "refresh failed: exit non-zero" || bad "exit 0: $out"
+[[ "$(head_)" == "$B" && "$(tag_)" == "$b" ]] && ok "the release stays (no rollback)" || bad "head=$(head_) TAG=$(tag_)"
+grep -q "^$b " "$tmp/history" && ok "recorded in the history" || bad "history: $(cat "$tmp/history" 2>/dev/null)"
+grep -q 'monitoring' <<<"$out" && ok "says what failed" || bad "out: $out"
+grep -q 'intermission_job_last_status{task="monitoring_reload"} 1' "$tmp/data/ops/textfile/intermission_job_monitoring_reload.prom" 2>/dev/null &&
+  ok "job status monitoring_reload 1" || bad "no monitoring_reload status"
+host
+rel "$B" -- STUB_MON=1
+grep -q 'intermission_job_last_status{task="monitoring_reload"} 0' "$tmp/data/ops/textfile/intermission_job_monitoring_reload.prom" 2>/dev/null &&
+  ok "job status monitoring_reload 0 after a good refresh" || bad "no monitoring_reload 0"
 
 echo "== untracked files survive"
 host

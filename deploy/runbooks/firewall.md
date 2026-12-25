@@ -217,7 +217,7 @@ Prometheus takes no pushed series. With the `monitoring` profile running:
 | `FirewallNotLoaded` | page | the table is gone: containers, recs-api included, can reach the LAN and the tailnet | `sudo systemctl start intermission-firewall.service`, then `sudo intermission-firewall check`; if apply fails, `journalctl -u intermission-firewall` |
 | `FirewallApplyFailed` | warn | the last apply was refused (usually a bad setting in `/etc/default/intermission-firewall`); the rules loaded before stay | `journalctl -u intermission-firewall`, fix the setting, start the service again |
 | `FirewallRepaired` | page (for an hour; a reboot clears it early) | an apply found the table deleted, flushed or edited since it loaded it, and put it back. Nothing in the stack does that | find out who or what did, before anything else: `journalctl -u intermission-firewall` shows when, and `sudo journalctl --since -2h` around it. Root and the docker group can do it; so can `systemctl restart nftables` (it flushes the whole ruleset). Harmless causes, each paging once: an nftables upgrade (`/var/log/apt/history.log`) that changes how `nft list` prints the table, and a time daemon's user removed (`nft list` then shows its uid instead of its name). If it is unexplained, treat it as a possible compromise (`take-offline.md`) |
-| `FirewallStatusStale` | page | no apply or remove for 45 minutes, for 10 more (the Pi has no clock battery, so a boot can stamp a stale time until the next run): the timer is stopped | `sudo systemctl start intermission-firewall.service intermission-firewall.timer` |
+| `FirewallStatusStale` | page | no apply or remove for 45 minutes, for 10 more (the Pi has no clock battery, so a boot can stamp a stale time; the timer runs again when the clock jumps to the right time): the timer is stopped. If it is running, was the clock wrong? `timedatectl`, `journalctl -b -u systemd-timesyncd` | `sudo systemctl start intermission-firewall.service intermission-firewall.timer` |
 | `FirewallStatusMissing` | page | no status at all for 15 minutes: the installed script predates the status file, or `firewall-exporter` is down or cannot read the directory | install the current script ("Updating it"); `docker compose ps firewall-exporter`; `ls -ld /run/intermission-firewall-metrics` must show `root root` and `drwxr-xr-x` |
 
 `FirewallNotLoaded` is expected while the firewall is lifted for a local build (`deploy.md`,
@@ -253,6 +253,11 @@ diff -u /usr/local/sbin/intermission-firewall /tmp/intermission-firewall.new
 sudo install -o root -g root -m 0755 /tmp/intermission-firewall.new /usr/local/sbin/intermission-firewall
 sudo systemctl start intermission-firewall.service
 ```
+
+Those steps update the script only. A change to the units (`deploy/systemd/intermission-firewall.*`
+or the Docker drop-in) needs `host-setup.sh`, which installs them and reloads systemd. The timer
+has run on clock jumps since `OnClockChange` was added to it; check that the host has it with
+`systemctl cat intermission-firewall.timer`.
 
 ## Turning it off
 

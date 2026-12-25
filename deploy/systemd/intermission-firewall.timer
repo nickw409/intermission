@@ -1,11 +1,17 @@
 # Re-applies the host firewall every 15 minutes (deploy/runbooks/firewall.md), so a new LAN
 # subnet or IPv6 prefix is blocked without a reboot. An unchanged ruleset is left alone.
+#
+# OnClockChange: also when the system clock jumps. The Pi has no clock battery, so it boots at
+# about the time it was shut down, and a run before NTP syncs writes that old time into the status
+# file. After the jump the status looks as old as the shutdown was long, and FirewallStatusStale
+# would page if the next run were more than 10 minutes away. A run right after the jump fixes it.
 [Unit]
 Description=Re-apply the Intermission host firewall
 
 [Timer]
 OnBootSec=5min
 OnUnitActiveSec=15min
+OnClockChange=yes
 
 [Install]
 WantedBy=timers.target

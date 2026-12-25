@@ -25,31 +25,83 @@ die() { log "ERROR: $*"; exit 1; }
 # user is neither root nor in the docker group), as opposed to any other Docker or registry error.
 docker_denied() { [[ "$1" == *"permission denied"*[Dd]ocker* ]]; }
 
-# run_as_deploy_user CMD [ARG...]: only root and the docker group can reach the Docker daemon. When
-# this user is refused (an admin account, say), re-run CMD as the deploy user through sudo, so the
-# script works from any admin shell; sudo still asks for the password and applies its own policy.
-# Any other Docker error is left for the real command to report.
+# run_as_deploy_user CMD [ARG...]: the deploy scripts run as the deploy user, whose jobs (nightly,
+# backup) must keep reading deploy/.env, deploy/history and data/ops/. Run them as that user
+# (`sudo -u deploy -H deploy/release.sh`, or from its own shell). As a safety net, CMD re-runs as
+# that user through sudo in two cases:
+#   - started as root (`sudo deploy/release.sh`, #156): root reaches Docker directly, and a root
+#     run leaves root-owned, mode 0600 files the deploy user's jobs cannot read. Root needs no
+#     password. With no deploy user on the host (a dev machine, the integration drill) it runs as
+#     root, unless the checkout belongs to another user (a deploy user under another name: set
+#     RECS_DEPLOY_USER) and RECS_RELEASE_CHECKOUT is not off (release.sh moves the checkout;
+#     build.sh adds worktrees to it).
+#   - started by a user Docker refuses with "permission denied" (an admin account outside the
+#     docker group, #155); sudo still asks for the password and applies its own policy. Any other
+#     Docker error is left for the real command to report.
+# Root still sources this file from the checkout before the switch: starting as the deploy user
+# avoids even that.
 #
-# The deploy user is RECS_DEPLOY_USER (default deploy). It must exist, not be root (a root run
-# leaves root-owned files the deploy user's jobs cannot read) and be in the docker group. With
-# DOCKER_HOST or DOCKER_CONTEXT set it stops instead: sudo resets the environment, so the re-run
-# would talk to a different daemon. For the same reason, other overrides do not carry over.
+# The deploy user is RECS_DEPLOY_USER (default deploy). It must exist, not be root (so the re-run
+# cannot loop) and be in the docker group. sudo resets the environment, so overrides would not
+# reach the re-run: it stops instead when one is set that the scripts or compose read
+# (dropped_overrides), naming them. They name daemons, projects, files, directories and limits,
+# and the re-run would quietly use deploy/.env's or the defaults.
 run_as_deploy_user() {
-  local out user="${RECS_DEPLOY_USER:-deploy}"
+  local out owner user="${RECS_DEPLOY_USER:-deploy}"
+  [[ "$user" =~ ^[a-z_][a-z0-9_-]*$ ]] || die "RECS_DEPLOY_USER '$user' is not a user name"
+  if [[ "$(id -u)" == 0 ]]; then
+    if ! id -u -- "$user" >/dev/null 2>&1; then
+      # No deploy user: a dev machine or the drill. A named one that is missing is a mistake.
+      [[ -z "${RECS_DEPLOY_USER:-}" ]] || die "running as root, and there is no user $user on this host to re-run as (RECS_DEPLOY_USER)"
+      if checkout_managed && [[ "$(stat -c %u "$REPO_DIR")" != 0 ]]; then
+        owner="$(stat -c %U "$REPO_DIR")"
+        die "running as root, there is no user $user, and the checkout $REPO_DIR belongs to $owner: run this as $owner (or set RECS_DEPLOY_USER=$owner); as root it would leave files $owner's jobs cannot read"
+      fi
+      return 0
+    fi
+    reexec_as "$user" "running as root" "running as root; re-running as $user (sudo -u $user), so its files stay $user's" "$@"
+  fi
   out="$(docker version --format '{{.Server.Version}}' 2>&1)" && return 0
   docker_denied "$out" || return 0
-  [[ "$user" =~ ^[a-z_][a-z0-9_-]*$ ]] || die "RECS_DEPLOY_USER '$user' is not a user name"
   if [[ "$(id -un)" == "$user" ]]; then
     die "$user cannot reach the Docker daemon (permission denied): add $user to the docker group, then log in again"
   fi
   id -u -- "$user" >/dev/null 2>&1 || die "cannot reach the Docker daemon (permission denied), and there is no user $user on this host to re-run as (RECS_DEPLOY_USER)"
+  reexec_as "$user" "cannot reach the Docker daemon (permission denied)" "no Docker access as $(id -un); re-running as $user (sudo -u $user)" "$@"
+}
+
+# reexec_as USER WHY LOGLINE CMD [ARG...]: run_as_deploy_user's switch. USER exists; refuse (WHY
+# starts each message) unless it is not root, is in the docker group and no override that sudo
+# would drop is set; then exec CMD as USER.
+reexec_as() {
+  local user="$1" why="$2" line="$3" dropped=() either=""
+  shift 3
+  [[ "$(id -u)" == 0 ]] || either=" either" # this caller cannot reach Docker either
   [[ "$(id -u -- "$user")" != 0 ]] || die "RECS_DEPLOY_USER must not be root: run this as the deploy user"
-  [[ " $(id -nG -- "$user") " == *" docker "* ]] || die "cannot reach the Docker daemon (permission denied), and $user is not in the docker group either"
-  if [[ -n "${DOCKER_HOST:-}" || -n "${DOCKER_CONTEXT:-}" ]]; then
-    die "cannot reach the Docker daemon (permission denied) with DOCKER_HOST/DOCKER_CONTEXT set: run this as $user yourself"
+  [[ " $(id -nG -- "$user" 2>/dev/null) " == *" docker "* ]] \
+    || die "$why, and $user is not in the docker group${either}: add it (usermod -aG docker $user) and run this as $user"
+  read -ra dropped <<<"$(dropped_overrides | tr '\n' ' ')"
+  if ((${#dropped[@]})); then
+    die "$why with ${dropped[*]} set: sudo -u $user would drop them; run this as $user yourself (sudo -u $user -H env NAME=value ...)"
   fi
-  log "no Docker access as $(id -un); re-running as $user (sudo -u $user)"
+  log "$line"
   exec sudo -u "$user" -H -- "$@"
+}
+
+# dropped_overrides: the exported names, one per line, that a sudo re-run would drop although the
+# scripts or compose read them: DOCKER_HOST, DOCKER_CONTEXT, COMPOSE_*, TAG, RECS_* (except
+# RECS_DEPLOY_USER, which picks the user), what compose.yaml interpolates (MODEL_*, TRAIN_*,
+# TMDB_API_KEY, GRAFANA_*, NODE_EXPORTER_*) and smoke.sh's SMOKE_*. deploy/tests/test_lib.sh
+# checks that every ${NAME} in compose*.yaml and smoke.sh is covered.
+dropped_overrides() {
+  local v
+  for v in $(compgen -e); do
+    case "$v" in
+      RECS_DEPLOY_USER) ;;
+      DOCKER_HOST | DOCKER_CONTEXT | TAG | TMDB_API_KEY | COMPOSE_* | RECS_* | MODEL_* | TRAIN_* \
+        | GRAFANA_* | NODE_EXPORTER_* | SMOKE_*) echo "$v" ;;
+    esac
+  done
 }
 
 # require_env_file: the env file exists, is private (forced to 0600) and holds no placeholder
@@ -391,6 +443,126 @@ wait_healthy() {
   until curl -fs -o /dev/null --max-time 3 -H "Host: $host" "$url"; do
     (( SECONDS < deadline )) || return 1
     sleep 2
+  done
+}
+
+# alert_names ORIGIN: the alert names the rules API of the Prometheus at ORIGIN
+# (http://host:port) reports, one per line, sorted (an alerting rule's object has "name" right
+# before "query"; a group's has "file" instead).
+alert_names() {
+  local json
+  json="$(curl -q -fs --noproxy '*' --max-time 3 "$1/api/v1/rules?type=alert")" || return 1
+  { grep -o '"name":"[^"]*","query"' <<<"$json" || true; } | sed 's/^"name":"\(.*\)","query"$/\1/' | sort -u
+}
+
+# rule_file_alerts DIR: the alert names in DIR/*.yml, one per line, sorted. Each rule is written
+# `- alert: Name` on a line of its own; deploy/tests/check_compose.py holds the files to that.
+rule_file_alerts() {
+  { cat "$1"/*.yml 2>/dev/null || true; } \
+    | sed -nE 's/^[[:space:]]*-[[:space:]]+alert:[[:space:]]+([A-Za-z_][A-Za-z0-9_]*)[[:space:]]*$/\1/p' | sort -u
+}
+
+# monitoring_id SERVICE: the id of SERVICE's container in the monitoring profile, in any state;
+# nothing if there is none. Fails, saying why, if compose fails, lists more than one (a leftover,
+# say from an interrupted recreate or a scale-up: `rm -sf SERVICE`, then `up -d`, leaves one; the
+# data is in a named volume, which rm keeps), or prints something that is not an id.
+monitoring_id() {
+  local ids
+  ids="$(compose --profile monitoring ps -a -q "$1")" || { log "docker compose ps -q $1 failed"; return 1; }
+  if [[ "$ids" == *$'\n'* ]]; then
+    log "more than one $1 container: $(tr '\n' ' ' <<<"$ids" | tr -cd '0-9a-f '); remove them with \`docker compose --profile monitoring rm -sf $1\`, then run \`docker compose --profile monitoring up -d\`"
+    return 1
+  fi
+  [[ -z "$ids" || "$ids" =~ ^[0-9a-f]{12,64}$ ]] || { log "docker compose ps -q $1 printed no container id"; return 1; }
+  printf '%s\n' "$ids"
+}
+
+# container_addr ID NETWORK: the IPv4 address container ID has on its compose project's network
+# NETWORK (the network named exactly <project>_NETWORK, the project read from the container's
+# com.docker.compose.project label, which is how compose found it), if the container is running.
+# Otherwise prints why and exits 1. The check talks to that address, not to a published loopback
+# port: a container's address on a Docker bridge belongs to that container alone, so the answers
+# come from it.
+container_addr() {
+  local line status project rest kv want addr="" found=0
+  line="$(docker inspect --type container \
+    -f '{{.State.Status}} {{index .Config.Labels "com.docker.compose.project"}}{{range $k, $v := .NetworkSettings.Networks}} {{$k}}={{$v.IPAddress}}{{end}}' "$1" 2>/dev/null)" \
+    || { echo "cannot be inspected (gone?)"; return 1; }
+  read -r status project rest <<<"$line"
+  [[ "$status" == running ]] || { echo "is not running (status ${status:-unknown})"; return 1; }
+  [[ "$project" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || { echo "has no compose project label"; return 1; }
+  want="${project}_$2"
+  for kv in $rest; do
+    if [[ "${kv%%=*}" == "$want" ]]; then
+      found=$((found + 1))
+      addr="${kv#*=}"
+    fi
+  done
+  ((found <= 1)) || { echo "is on network $want more than once"; return 1; }
+  [[ "$addr" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || { echo "has no IPv4 address on network $want"; return 1; }
+  printf '%s\n' "$addr"
+}
+
+# refresh_monitoring: after a successful release, whose files are checked out, bring a running
+# monitoring profile in line with them (#190). release.sh restarts only caddy, api and model;
+# Prometheus and Alertmanager read their config and rules only when they start, and a checkout
+# replaces those files with new ones, so a running container keeps the old ones. Which files a
+# running one has cannot be told from the previous release (it may have missed a refresh), so
+# every release recreates both: `--profile monitoring up -d` (starts new services, recreates
+# changed ones), then `--force-recreate prometheus alertmanager`, then wait
+# (RECS_MONITORING_WAIT seconds, default 180) until both run, Alertmanager is ready and
+# Prometheus reports exactly the alerts of deploy/alerts/*.yml. The containers must be new ones
+# (ids other than before the recreate), and the answers must come from them: each is asked at
+# its own address on its compose network (Prometheus on `monitoring`, Alertmanager on
+# `alerts`), never through the loopback ports. Returns non-zero, saying why, if any step fails.
+# Nothing happens if Prometheus is neither running nor restarting (the profile is optional; a
+# stopped one was stopped on purpose).
+refresh_monitoring() {
+  local wait="${RECS_MONITORING_WAIT:-180}" present want got diff deadline
+  local old_prom old_am prom_id am_id prom_addr am_addr
+  [[ "$wait" =~ ^[0-9]+$ ]] || { log "RECS_MONITORING_WAIT must be a number of seconds, not '$wait'"; return 1; }
+  present="$(compose --profile monitoring ps --status running --status restarting --services)" \
+    || { log "docker compose --profile monitoring ps failed: monitoring not refreshed"; return 1; }
+  if [[ " $(tr '\n' ' ' <<<"$present") " != *" prometheus "* ]]; then
+    log "the monitoring profile is not running: not refreshed"
+    return 0
+  fi
+  if ! old_prom="$(monitoring_id prometheus)" || ! old_am="$(monitoring_id alertmanager)"; then
+    log "cannot tell which Prometheus and Alertmanager containers run: monitoring not refreshed"
+    return 1
+  fi
+  log "recreating Prometheus and Alertmanager with this commit's config and rules"
+  compose --profile monitoring up -d || { log "docker compose --profile monitoring up -d failed"; return 1; }
+  compose --profile monitoring up -d --force-recreate --no-deps prometheus alertmanager \
+    || { log "recreating Prometheus and Alertmanager failed"; return 1; }
+  if ! prom_id="$(monitoring_id prometheus)" || ! am_id="$(monitoring_id alertmanager)" \
+    || [[ -z "$prom_id" || -z "$am_id" ]]; then
+    log "no Prometheus or Alertmanager container after the recreate"
+    return 1
+  fi
+  if [[ "$prom_id" == "$old_prom" || "$am_id" == "$old_am" ]]; then
+    log "Prometheus and Alertmanager were not recreated (same containers as before)"
+    return 1
+  fi
+  want="$(rule_file_alerts "$DEPLOY_DIR/alerts")"
+  deadline=$((SECONDS + wait))
+  while :; do
+    if ! prom_addr="$(container_addr "$prom_id" monitoring)"; then
+      diff="Prometheus and Alertmanager are not both running: Prometheus container ${prom_id:0:12} $prom_addr"
+    elif ! am_addr="$(container_addr "$am_id" alerts)"; then
+      diff="Prometheus and Alertmanager are not both running: Alertmanager container ${am_id:0:12} $am_addr"
+    elif ! curl -q -fs --noproxy '*' -o /dev/null --max-time 3 "http://$am_addr:9093/-/ready"; then
+      diff="Alertmanager is not ready (container ${am_id:0:12} at $am_addr)"
+    elif ! got="$(alert_names "http://$prom_addr:9090")"; then
+      diff="no answer from Prometheus (container ${prom_id:0:12} at $prom_addr)"
+    else
+      diff="$({ diff <(printf '%s\n' "$want") <(printf '%s\n' "$got") || true; } \
+        | sed -n 's/^< /missing /p; s/^> /extra /p' | paste -sd' ' | tr -cd '[:alnum:]_ :-')"
+      [[ -n "$diff" ]] || { log "monitoring runs this commit's files: Prometheus has its $(grep -c . <<<"$want" || true) alert rules"; return 0; }
+      diff="Prometheus does not run this commit's alert rules: $diff"
+    fi
+    (( SECONDS < deadline )) || { log "monitoring not refreshed within $wait s: $diff"; return 1; }
+    sleep 3
   done
 }
 
