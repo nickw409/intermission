@@ -9,6 +9,9 @@
 #   - the local Caddyfile and web build (web/dist) mounted read-only, so
 #     `npm --prefix web run build` and Caddyfile edits apply after
 #     `docker compose ... restart caddy` without rebuilding the image.
+#     Build the web app first: a missing web/dist stops caddy from starting (create_host_path:
+#     false, as for every file mounted from the checkout) instead of leaving a root-owned
+#     directory there that the next build cannot write.
 # Plain HTTP, no Funnel. Set RECS_SITE_ORIGIN=http://localhost:8088 in the env file and browse to
 # http://localhost:8088.
 #
@@ -23,8 +26,16 @@ services:
     ports: !override
       - "127.0.0.1:${RECS_DEV_HTTP_PORT:-8088}:8080"
     volumes:
-      - ./Caddyfile:/etc/caddy/Caddyfile:ro
-      - ../web/dist:/srv/www:ro
+      - type: bind
+        source: ./Caddyfile
+        target: /etc/caddy/Caddyfile
+        read_only: true
+        bind: { create_host_path: false }
+      - type: bind
+        source: ../web/dist
+        target: /srv/www
+        read_only: true
+        bind: { create_host_path: false }
 
   api:
     environment:
@@ -70,7 +81,11 @@ services:
     ports: !override
       - "127.0.0.1:9094:9093"
     volumes: !override
-      - ./monitoring/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - type: bind
+        source: ./monitoring/alertmanager.yml
+        target: /etc/alertmanager/alertmanager.yml
+        read_only: true
+        bind: { create_host_path: false }
       - ${RECS_DEV_DATA_DIR:-../data/dev}/ops/alerting:/etc/alertmanager/secrets:ro
       - alertmanager-data:/alertmanager
 

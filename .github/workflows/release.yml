@@ -49,6 +49,8 @@ jobs:
         with: { persist-credentials: false }
       - name: Compose hardening and published-port gate
         run: python3 deploy/tests/check_compose.py
+      - name: Compose gate's own tests (image pins, checkout binds, pull policy)
+        run: python3 deploy/tests/test_check_compose.py
       - name: shellcheck
         run: shellcheck -x deploy/*.sh deploy/tests/*.sh
       - name: lib.sh guards (placeholder secrets, env mode, SHA check, shared lock)
