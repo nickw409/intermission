@@ -1,18 +1,34 @@
 # Deploy
 
 Every production change is one image set, tagged with a short git SHA, deployed by one command.
-Commands run from the repo root on the host, as the deploy user (a member of the `docker` group).
-`release.sh` can also be started from an admin account outside that group: when Docker refuses it
-with "permission denied", it re-runs the same command as the deploy user through `sudo -u deploy`
-(asking for your sudo password). Don't start it with `sudo` yourself: as root it reaches Docker
-directly, runs as root and leaves root-owned files (`deploy/.env`, `deploy/history`) that the
-deploy user's jobs can no longer read.
+Commands run from the repo root on the host, as the deploy user (a member of the `docker` group):
+`sudo -u deploy -H deploy/release.sh`, or from the deploy user's own shell. Two safety nets catch
+the other ways of starting it, and re-run the same command as the deploy user through `sudo -u
+deploy` (`build.sh` does the same):
+- from an admin account outside that group, when Docker refuses it with "permission denied"
+  (asking for your sudo password);
+- as root (`sudo deploy/release.sh`), so `deploy/.env`, `deploy/history`, the lock and
+  `data/ops/` stay the deploy user's files (as root they would be root-owned and mode 0600, and
+  the nightly and backup jobs could no longer read them). Root still reads `deploy/lib.sh` from the
+  checkout before it switches, so prefer starting it as the deploy user. As root it runs as root
+  only on a host with no deploy user, and there only if the checkout is root's own or
+  `RECS_RELEASE_CHECKOUT=off` (a dev machine); it refuses if
+  the deploy user exists but is not in the `docker` group (add it: `sudo usermod -aG docker
+  deploy`), and if there is no user `deploy` but the checkout belongs to someone else (set
+  `RECS_DEPLOY_USER` to that user).
 
-`sudo` resets the environment, so overrides (`RECS_*`, `RELEASE_LOCK_WAIT`, `DOCKER_HOST`) do not
-reach the re-run; with `DOCKER_HOST` or `DOCKER_CONTEXT` set it stops instead of switching. Pass
-overrides as the deploy user yourself, from the repo root:
-`sudo -u deploy -H env RELEASE_LOCK_WAIT=600 deploy/release.sh`. `RECS_DEPLOY_USER` names a deploy
-user other than `deploy`; it must exist, be in the `docker` group and not be root.
+`sudo` resets the environment, so overrides would not reach the re-run: with any of `RECS_*`
+(other than `RECS_DEPLOY_USER`), `COMPOSE_*`, `TAG`, `DOCKER_HOST`, `DOCKER_CONTEXT`, the names
+`compose.yaml` reads (`MODEL_*`, `TRAIN_*`, `TMDB_API_KEY`, `GRAFANA_*`, `NODE_EXPORTER_*`) or
+`smoke.sh`'s `SMOKE_*` set it stops instead of switching, and names them. Pass overrides as the deploy user yourself, from the repo
+root: `sudo -u deploy -H env RELEASE_LOCK_WAIT=600 deploy/release.sh` (`RELEASE_LOCK_WAIT` and
+`BUILD_JOBS` are simply dropped by a re-run). `RECS_DEPLOY_USER` names a deploy user other than
+`deploy`; it must exist, be in the `docker` group and not be root.
+
+If an earlier release ran as root (before this safety net), `deploy/.env`, `deploy/history` and
+the lock are root's, and the next run as the deploy user fails reading them. Give them back:
+`sudo chown deploy: deploy/.env deploy/history deploy/ops.lock` (whichever exist; `ls -l
+deploy/` shows them) and `sudo chown -R deploy: data/ops`.
 
 ## Routine deploy
 
@@ -242,6 +258,14 @@ release waits at most 2 minutes for it (`RELEASE_LOCK_WAIT`), then stops and nam
 
 Development uses a separate compose project (`intermission-dev`), port 127.0.0.1:8088 and data
 directory `data/dev/` (see `deploy/compose.dev.yaml`), so it never touches production.
+Run `npm --prefix web run build` before the first `up`: dev serves `web/dist` from the checkout,
+and caddy does not start without it.
+
+Config files mounted from the checkout (the Prometheus, Alertmanager and Grafana configs, the
+alert rules, dev's Caddyfile) use `create_host_path: false`. A container whose file is missing
+fails to start with "bind source path does not exist" instead of getting an empty root-owned
+directory in its place: restore the file (`git status`, `git checkout -- <path>`) and start it
+again.
 
 ### cosign's network
 

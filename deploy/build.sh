@@ -12,7 +12,7 @@
 # firewall is loaded (deploy/firewall.sh): its build steps could not reach the internet.
 # shellcheck source=lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
-# From an admin shell (not in the docker group), re-run as the deploy user, like release.sh.
+# Started as root, or from an admin shell outside the docker group: re-run as the deploy user, like release.sh.
 run_as_deploy_user "$DEPLOY_DIR/build.sh" "$@"
 
 force=0

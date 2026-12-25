@@ -44,8 +44,10 @@ import (
 // cast) with 200, so the movie page just shows less. Nothing here ever
 // answers 5xx. A TMDB answer with nothing usable is treated like "no
 // details" (remembered for negativeTTL, never written to disk). Failures
-// are remembered and cached by browsers exactly as for posters (busyTTL
-// for a TMDB 429 or 5xx, no-store when our own budget ran out; see
+// are remembered and cached by browsers exactly as for posters: busyTTL
+// for a TMDB 5xx, 408 or 425, doubling for each in a row; busyTTL, without
+// doubling, for a 429 (which also pauses all TMDB requests; pause.go);
+// no-store when our own budget ran out or the pause is on (see
 // failureCacheControl).
 
 // Limits on details.
@@ -171,6 +173,7 @@ func (h *handler) fetchDetailsAndRecord(ctx context.Context, id int64) ([]byte, 
 		h.noteFailure(ctx, "details", id, err, h.detailsNegative)
 		return nil, err
 	}
+	h.detailsNegative.forget(id) // ends any busy streak
 	b, err := json.Marshal(cachedDetails{FetchedAt: h.now().Unix(), Details: d})
 	if err != nil {
 		return nil, err
@@ -181,6 +184,9 @@ func (h *handler) fetchDetailsAndRecord(ctx context.Context, id int64) ([]byte, 
 
 // fetchDetails runs steps 2-4 above.
 func (h *handler) fetchDetails(ctx context.Context, id int64) (MovieDetails, error) {
+	if h.pause.active(h.now()) { // as in fetch: no lookup while paused
+		return MovieDetails{}, errLimited
+	}
 	if allowed, _ := h.lookup.Allow(); !allowed {
 		return MovieDetails{}, errLimited
 	}
@@ -195,7 +201,7 @@ func (h *handler) fetchDetails(ctx context.Context, id int64) (MovieDetails, err
 	if m.TMDBID == nil || *m.TMDBID <= 0 {
 		return MovieDetails{}, errNoDetails
 	}
-	if allowed, _ := h.limiter.Allow(); !allowed {
+	if !h.allowUpstream() {
 		return MovieDetails{}, errLimited
 	}
 	ctx, cancel := context.WithTimeout(ctx, h.timeout)
