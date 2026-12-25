@@ -1,22 +1,32 @@
 # Deploy
 
 Every production change is one image set, tagged with a short git SHA, deployed by one command.
-Commands run from the repo root on the host, as the deploy user (a member of the `docker` group).
-`release.sh` can also be started from an admin account outside that group: when Docker refuses it
-with "permission denied", it re-runs the same command as the deploy user through `sudo -u deploy`
-(asking for your sudo password). Started as root (`sudo deploy/release.sh`), it re-runs itself as
-the deploy user too, so `deploy/.env`, `deploy/history`, the lock and `data/ops/` stay the deploy
-user's files (as root they would be root-owned and mode 0600, and the nightly and backup jobs could
-no longer read them). As root it runs as root only on a host with no deploy user (a dev machine);
-if the deploy user exists but is not in the `docker` group, it refuses rather than run as root:
-add it (`sudo usermod -aG docker deploy`) and run it as that user. `build.sh` does the same.
+Commands run from the repo root on the host, as the deploy user (a member of the `docker` group):
+`sudo -u deploy -H deploy/release.sh`, or from the deploy user's own shell. Two safety nets catch
+the other ways of starting it, and re-run the same command as the deploy user through `sudo -u
+deploy` (`build.sh` does the same):
+- from an admin account outside that group, when Docker refuses it with "permission denied"
+  (asking for your sudo password);
+- as root (`sudo deploy/release.sh`), so `deploy/.env`, `deploy/history`, the lock and
+  `data/ops/` stay the deploy user's files (as root they would be root-owned and mode 0600, and
+  the nightly and backup jobs could no longer read them). Root still reads `deploy/lib.sh` from the
+  checkout before it switches, so prefer starting it as the deploy user. As root it runs as root
+  only on a host with no deploy user whose checkout is root's own (a dev machine); it refuses if
+  the deploy user exists but is not in the `docker` group (add it: `sudo usermod -aG docker
+  deploy`), and if there is no user `deploy` but the checkout belongs to someone else (set
+  `RECS_DEPLOY_USER` to that user).
 
-`sudo` resets the environment, so overrides (`RECS_*`, `RELEASE_LOCK_WAIT`, `DOCKER_HOST`) do not
-reach the re-run; with `DOCKER_HOST` or `DOCKER_CONTEXT` set it stops instead of switching, and as
-root it also stops on any `RECS_*` override (`sudo RECS_DATA_DIR=... deploy/release.sh`), which
-would otherwise be dropped silently. Pass overrides as the deploy user yourself, from the repo root:
-`sudo -u deploy -H env RELEASE_LOCK_WAIT=600 deploy/release.sh`. `RECS_DEPLOY_USER` names a deploy
-user other than `deploy`; it must exist, be in the `docker` group and not be root.
+`sudo` resets the environment, so overrides would not reach the re-run: with any of `RECS_*`
+(other than `RECS_DEPLOY_USER`), `COMPOSE_*`, `TAG`, `DOCKER_HOST` or `DOCKER_CONTEXT` set it stops
+instead of switching, and names them. Pass overrides as the deploy user yourself, from the repo
+root: `sudo -u deploy -H env RELEASE_LOCK_WAIT=600 deploy/release.sh` (`RELEASE_LOCK_WAIT` and
+`BUILD_JOBS` are simply dropped by a re-run). `RECS_DEPLOY_USER` names a deploy user other than
+`deploy`; it must exist, be in the `docker` group and not be root.
+
+If an earlier release ran as root (before this safety net), `deploy/.env`, `deploy/history` and
+the lock are root's, and the next run as the deploy user fails reading them. Give them back:
+`sudo chown deploy: deploy/.env deploy/history deploy/ops.lock` (whichever exist; `ls -l
+deploy/` shows them) and `sudo chown -R deploy: data/ops`.
 
 ## Routine deploy
 

@@ -18,7 +18,7 @@
 # deploying the running SHA again just re-checks it. Exits non-zero on any failure.
 # shellcheck source=lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
-# From an account outside the docker group, re-run this same command as the deploy user.
+# Started as root, or from an account outside the docker group: re-run as the deploy user.
 run_as_deploy_user "$DEPLOY_DIR/release.sh" "$@"
 
 # The deploy checks out another commit, which can replace this file while it runs. That is safe:

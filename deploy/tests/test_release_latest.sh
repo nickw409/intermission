@@ -251,10 +251,19 @@ printf '#!/usr/bin/env bash\n{ printf "sudo"; printf " [%%s]" "$@"; echo; } >> "
 printf '#!/usr/bin/env bash\ncase "$*" in -un) echo admin ;; "-u -- deploy") echo 1001 ;; "-nG -- deploy") echo "deploy docker" ;; *) exit 1 ;; esac\n' > "$tmp/denied/id"
 chmod +x "$tmp/denied/docker" "$tmp/denied/sudo" "$tmp/denied/id"
 deploy_dir="$(cd "$tmp/repo/deploy" && pwd -P)"
-rel "$(c 3)" --no-rollback "$(c 4)" -- PATH="$tmp/denied:$tmp/bin:$PATH"
+# Without overrides (sudo would drop them): the re-run, with its own path and arguments.
+: > "$tmp/log"
+scrub=(); for v in $(compgen -e); do [[ "$v" == RECS_* || "$v" == TAG || "$v" == COMPOSE_* ]] && scrub+=(-u "$v"); done
+out="$(env "${scrub[@]}" PATH="$tmp/denied:$tmp/bin:$PATH" STUB_LOG="$tmp/log" STUB_DIR="$tmp/stub" \
+  "$tmp/repo/deploy/release.sh" --no-rollback "$(c 4)" 2>&1)"; rc=$?
 [[ $rc -eq 0 ]] && grep -qxF "sudo [-u] [deploy] [-H] [--] [$deploy_dir/release.sh] [--no-rollback] [$(c 4)]" "$tmp/log" \
   && ok "sudo -u deploy with its own path and arguments" || bad "re-run: rc=$rc log=$(cat "$tmp/log") out=$out"
 [[ "$(called fetch)" -eq 0 && "$(called build)" -eq 0 ]] && ok "nothing fetched or built first" || bad "acted before re-running: $(cat "$tmp/log")"
+# With this harness's RECS_* overrides set, the re-run would drop them: refused, naming them.
+rel "$(c 3)" --no-rollback "$(c 4)" -- PATH="$tmp/denied:$tmp/bin:$PATH"
+[[ $rc -ne 0 ]] && ! grep -q '^sudo' "$tmp/log" && grep -q 'RECS_ENV_FILE' <<<"$out" \
+  && ok "overrides set: refused, naming them, no re-run" || bad "overrides: rc=$rc log=$(cat "$tmp/log") out=$out"
+[[ "$(called fetch)" -eq 0 && "$(called build)" -eq 0 ]] && ok "nothing fetched or built either" || bad "acted: $(cat "$tmp/log")"
 
 
 if [[ $fails -gt 0 ]]; then
