@@ -224,6 +224,61 @@ tests:
         alertname: JobFailed
         exp_alerts: []
 
+  # Automatic deploys: a failed one fires ReleaseFailed at once (and never AutoReleaseStale as well);
+  # it clears on success.
+  - interval: 1h
+    input_series:
+      - series: 'intermission_job_last_status{task="release"}'
+        values: '1x9 0x3'
+      - series: 'intermission_job_last_success_timestamp_seconds{task="release"}'
+        values: '0x9 36000x3'
+    alert_rule_test:
+      - eval_time: 9h
+        alertname: ReleaseFailed
+        exp_alerts:
+          - exp_labels: { severity: warn, task: release }
+            exp_annotations:
+              summary: 'An automatic deploy failed; automatic deploys are paused'
+              runbook: deploy/runbooks/deploy.md
+      - eval_time: 9h
+        alertname: AutoReleaseStale
+        exp_alerts: []
+      - eval_time: 9h
+        alertname: JobFailed
+        exp_alerts: []
+      - eval_time: 11h
+        alertname: ReleaseFailed
+        exp_alerts: []
+
+  # No success for more than 6 hours without a failure: AutoReleaseStale. No series (the timer never
+  # ran on this host): nothing.
+  - interval: 1h
+    input_series:
+      - series: 'intermission_job_last_status{task="release"}'
+        values: '0x8'
+      - series: 'intermission_job_last_success_timestamp_seconds{task="release"}'
+        values: '0x8'
+    alert_rule_test:
+      - eval_time: 6h
+        alertname: AutoReleaseStale
+        exp_alerts: []
+      - eval_time: 7h
+        alertname: AutoReleaseStale
+        exp_alerts:
+          - exp_labels: { severity: warn, task: release }
+            exp_annotations:
+              summary: 'Automatic deploys have not worked for 6 hours (paused, stopped or cut off)'
+              runbook: deploy/runbooks/deploy.md
+      - eval_time: 7h
+        alertname: ReleaseFailed
+        exp_alerts: []
+  - interval: 1h
+    input_series: []
+    alert_rule_test:
+      - eval_time: 8h
+        alertname: AutoReleaseStale
+        exp_alerts: []
+
   # A refused image set (deploy/fetch-images.sh exit 3) fires ImageVerifyRefused, not JobFailed;
   # it clears once a release verifies its images.
   - interval: 1m

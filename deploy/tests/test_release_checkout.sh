@@ -20,6 +20,9 @@
 #   - untracked files in the checkout survive a deploy
 #   - an artifact the new recs-model refuses (3), no CURRENT (4), or a check that hangs: exit 1,
 #     nothing changed; only a refusal records artifact_check 1; a hung check's container is removed
+#   - automatic deploys: paused (auto-release.paused, next to the history) by a release that fails
+#     after the switch and, before the switch, by going back to an older version; not by a forward
+#     release, a re-check or a release refused before any change
 #   - Docker calls that hang after the switch (ps, logs) do not hold up the rollback; a hung
 #     monitoring `up` leaves the release in place
 #   - a `compose up` or a smoke test that hangs is stopped and rolled back, never left half-done
@@ -156,7 +159,7 @@ chmod 755 "$tmp/bin/"* "$tmp/gitwrap/git"
 
 # host [HEAD]: a fresh clone at HEAD (default A), running A.
 host() {
-  rm -rf "$tmp/repo" "$tmp/data" "$tmp/history" "$tmp/log" "$tmp/log.docker"
+  rm -rf "$tmp/repo" "$tmp/data" "$tmp/history" "$tmp/log" "$tmp/log.docker" "$tmp/auto-release.paused"
   g clone -q "$tmp/origin.git" "$tmp/repo"
   git -C "$tmp/repo" checkout -q "${1:-$A}" 2>/dev/null || git -C "$tmp/repo" reset -q --hard "${1:-$A}"
   mkdir -p "$tmp/data"/{db,exports,posters,reports,artifacts}
@@ -471,6 +474,25 @@ rel "$B" -- STUB_HANG=version RECS_QUICK_TIMEOUT=2
 host
 rel "$B" -- STUB_MON=1 STUB_HANG=monitoring RECS_UP_TIMEOUT=2
 [[ $rc -eq 1 && "$(tag_)" == "$b" ]] && grep -q 'monitoring up -d failed' <<<"$out" && ok "monitoring up hangs: stopped, the release stays" || bad "monitoring: rc=$rc TAG=$(tag_): $out"
+
+echo "== automatic deploys are paused by a failure after the switch and by going back"
+paused="$tmp/auto-release.paused"
+host
+rel "$B"
+[[ $rc -eq 0 && ! -e "$paused" ]] && ok "forward: not paused" || bad "rc=$rc $(cat "$paused" 2>/dev/null)"
+rel "$B"
+[[ $rc -eq 0 && ! -e "$paused" ]] && ok "re-check: not paused" || bad "rc=$rc $(cat "$paused" 2>/dev/null)"
+rel "$A" -- STUB_CHECK_RC=3
+[[ $rc -eq 1 && ! -e "$paused" ]] && ok "refused before any change: not paused" || bad "rc=$rc $(cat "$paused" 2>/dev/null)"
+rel "$A"
+[[ $rc -eq 0 && "$(tag_)" == "$a" ]] && grep -q "$a was deployed by hand over $b" "$paused" && ok "back to A: paused, says why" || bad "rc=$rc $(cat "$paused" 2>/dev/null): $out"
+host
+rel "$B" -- STUB_SMOKE_FAIL="$b"
+[[ $rc -eq 1 ]] && grep -q "release $b failed" "$paused" && ok "failed and rolled back: paused" || bad "rc=$rc $(cat "$paused" 2>/dev/null)"
+host "$B"; sed -i "s/^TAG=.*/TAG=$b/" "$tmp/env"; mkdir "$paused"
+rel "$A"
+[[ $rc -eq 1 && "$(tag_)" == "$b" ]] && ! grep -q '^up ' "$tmp/log" && ok "cannot pause: does not go back" || bad "rc=$rc TAG=$(tag_)"
+rmdir "$paused"
 
 echo "== untracked files survive"
 host

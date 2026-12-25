@@ -17,10 +17,13 @@
 # Alertmanager so they run the commit's files too (lib.sh refresh_monitoring). Safe to re-run:
 # deploying the running SHA again just re-checks it.
 #
+# Automatic deploys (auto-release.sh) are paused by a release that fails after the switch, and by
+# going back to an older version on purpose: the next tick would deploy the newer one again.
+#
 # Exit codes:
 #   0   deployed (or re-checked)
 #   75  probably temporary: nothing changed, and trying again later may work. Another operation holds
-#       the lock, or the image fetch took too long; with no SHA also: GitHub or the registry cannot
+#       the lock, the image fetch took too long, or Sigstore did not answer; with no SHA also: GitHub or the registry cannot
 #       be reached (with one, a commit or image set it cannot get is exit 1)
 #   other (1 unless a command failed unexpectedly): needs a person. Refused before any change, or
 #       failed after it (rolled back, or not: the log says), or deployed with monitoring not refreshed
@@ -94,6 +97,9 @@ if checkout_managed; then
   fi
 fi
 
+going_back=0
+if [[ -n "$previous" ]]; then moves_forward "$new_commit" "$previous" || going_back=1; fi
+
 obtain_images "$1" "${image_args[@]}"
 
 # Preflight, before anything changes: the new recs-model must accept the artifact CURRENT points
@@ -151,6 +157,11 @@ deploy() {
     || { log "smoke test failed (or took more than ${RECS_SMOKE_TIMEOUT:-180} s)"; return 1; }
 }
 
+if ((going_back)); then
+  pause_auto_release "$tag was deployed by hand over $previous, and is not newer" || die "release $tag stopped before any change"
+  log "automatic deploys are paused ($AUTO_PAUSE_FILE), or the next one would undo this"
+fi
+
 if deploy "$tag" "$new_commit"; then
   {
     if [[ -f "$HISTORY" ]]; then grep -v "^$tag " "$HISTORY" || true; fi  # grep: 1 = no other lines
@@ -188,6 +199,7 @@ if deploy "$tag" "$new_commit"; then
 fi
 
 log "release $tag FAILED"
+pause_auto_release "release $tag failed after the switch (see the log of that run)" || true
 RECS_COMPOSE_LIMIT="$QUICK_LIMIT" compose logs --no-color --tail 50 api model caddy >&2 || true
 # Only images known to be missing rule a rollback out: if Docker did not answer in time, try it
 # (compose never pulls them, so it fails cleanly if they are gone).

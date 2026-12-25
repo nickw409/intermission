@@ -63,6 +63,8 @@ jobs:
         run: deploy/tests/test_release_checkout.sh
       - name: release.sh refreshes a running monitoring profile (recreate, rules check)
         run: deploy/tests/test_release_monitoring.sh
+      - name: auto-release.sh (when it deploys, retries or pauses)
+        run: deploy/tests/test_auto_release.sh
       - name: init-data.sh owners and modes (as root, in a container)
         run: deploy/tests/test_init_data.sh
       - name: nightly.sh steps (retrain local / off)

@@ -78,8 +78,29 @@ groups:
           summary: 'A release is blocked: its recs-model cannot load the current model artifact (retrain first)'
           runbook: deploy/runbooks/deploy.md
 
+      # deploy/auto-release.sh paused the automatic deploys because one needs a person: it failed
+      # (rolled back or not), or was refused. Clears when a later run finds nothing left to deploy.
+      - alert: ReleaseFailed
+        expr: max by (task) (intermission_job_last_status{task="release"}) != 0
+        labels: { severity: warn }
+        annotations:
+          summary: 'An automatic deploy failed; automatic deploys are paused'
+          runbook: deploy/runbooks/deploy.md
+
+      # No run of auto-release.sh has succeeded for 6 hours and none reported a failure: GitHub, the
+      # registry or Sigstore stay out of reach (exit 75 every time), a run died half-way, the
+      # deploys were paused by hand, or the timer stopped. Never fires where the timer has never run.
+      - alert: AutoReleaseStale
+        expr: |
+          time() - max by (task) (intermission_job_last_success_timestamp_seconds{task="release"}) > 6 * 3600
+            unless on (task) max by (task) (intermission_job_last_status{task="release"}) != 0
+        labels: { severity: warn }
+        annotations:
+          summary: 'Automatic deploys have not worked for 6 hours (paused, stopped or cut off)'
+          runbook: deploy/runbooks/deploy.md
+
       # deploy/fetch-images.sh found published images that fail signature verification (#97):
-      # possible tampering, or a Sigstore outage. The release stopped before any change. Clears
+      # possible tampering (a Sigstore outage is not reported as this, #207). The release stopped before any change. Clears
       # when a release verifies its images.
       - alert: ImageVerifyRefused
         expr: max by (task) (intermission_job_last_status{task="image_verify"}) != 0
