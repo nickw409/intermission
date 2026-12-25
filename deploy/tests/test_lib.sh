@@ -184,6 +184,7 @@ EOF
 cat > "$tmp/rbin/sudo" <<'EOF'
 #!/usr/bin/env bash
 printf 'SUDO'; printf ' [%s]' "$@"; echo
+exit "${STUB_SUDO_RC:-0}"
 EOF
 cat > "$tmp/rbin/id" <<'EOF'
 #!/usr/bin/env bash
@@ -236,6 +237,7 @@ expect_refused "already the deploy user: names the docker group" "add deploy to 
 expect_refused "no such deploy user: says so" "no user deploy on this host" STUB_USER=someone-else
 expect_refused "deploy user with uid 0: refused" "must not be root" STUB_UID=0
 expect_refused "deploy user outside the docker group: refused" "not in the docker group either" STUB_GROUPS=deploy
+expect_refused "deploy only in a docker-like group: refused" "not in the docker group either" STUB_GROUPS="deploy dockerroot"
 expect_refused "DOCKER_HOST set: stops instead of switching daemon" "DOCKER_HOST" DOCKER_HOST=tcp://elsewhere:2375
 expect_refused "DOCKER_CONTEXT set: stops" "DOCKER_CONTEXT" DOCKER_CONTEXT=other
 expect_refused "RECS_DEPLOY_USER not a user name: refused" "not a user name" RECS_DEPLOY_USER=-x
@@ -281,6 +283,17 @@ expect_refused_root "root, named RECS_DEPLOY_USER missing: refused" "no user ops
 expect_refused_root "root, RECS_* override would be dropped: refused, names it" "RECS_ENV_FILE" \
   RECS_ENV_FILE=/x/env
 expect_refused_root "root, DOCKER_HOST set: refused" "DOCKER_HOST" DOCKER_HOST=tcp://elsewhere:2375
+expect_refused_root "root, DOCKER_CONTEXT set: refused" "DOCKER_CONTEXT" DOCKER_CONTEXT=other
+expect_refused_root "root, RECS_DATA_DIR override: refused, names it" "RECS_DATA_DIR" RECS_DATA_DIR=/x/d
+out="$(radr RECS_DATA_DIR=/x/d RECS_HISTORY_FILE=/x/h)"
+grep -q RECS_DATA_DIR <<<"$out" && grep -q RECS_HISTORY_FILE <<<"$out" && grep -qx 'rc=1' <<<"$out" \
+  && ok "root, two RECS_* overrides: both named" || bad "root two overrides: $out"
+expect_refused_root "root, deploy only in a docker-like group: refused" "not in the docker group" STUB_GROUPS="deploy dockerroot"
+expect_refused_root "root, RECS_DEPLOY_USER not a user name: refused" "not a user name" RECS_DEPLOY_USER=-x
+out="$(env "${scrub[@]}" PATH="$tmp/rbin:$PATH" STUB_ME=root STUB_MYUID=0 STUB_INFO_RC=0 STUB_SUDO_RC=7 \
+  bash -c "source '$here/lib.sh'; run_as_deploy_user /x/r; echo continued" 2>&1; echo "rc=$?")"
+grep -qx 'rc=7' <<<"$out" && ! grep -qx continued <<<"$out" \
+  && ok "root re-run: its exit status is the script's" || bad "root re-run status: $out"
 expect_refused_root "root, COMPOSE_FILE would be dropped: refused" "COMPOSE_FILE" COMPOSE_FILE=/x/c.yaml
 expect_refused_root "root, TAG would be dropped: refused" "TAG" TAG=abc1234
 # No user named deploy, but the checkout is someone's (a deploy user under another name): running
