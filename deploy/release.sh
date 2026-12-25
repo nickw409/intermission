@@ -179,13 +179,14 @@ if deploy "$tag" "$new_commit"; then
     printf '%s %s\n' "$tag" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   } | tail -n 5 > "$HISTORY.tmp"
   mv -f "$HISTORY.tmp" "$HISTORY"
-  rm -f "$UNFINISHED_FILE"
   log "release $tag OK (previous: ${previous:-none})"
   # Monitoring reads its config and rules only when it starts: bring it in line with this commit.
   # A failure leaves the release in place (the site is fine) but exits non-zero.
   monitoring_rc=0
   refresh_monitoring || monitoring_rc=1
   job_status monitoring_reload "$monitoring_rc"
+  # Only now: a run that dies during the refresh leaves the old alert rules running, unnoticed.
+  rm -f "$UNFINISHED_FILE"
   # A successful release supersedes any earlier one the preflight blocked (RetrainRequired).
   job_status artifact_check 0
   # The artifact loads, but was it trained by different training code? Then the site serves a

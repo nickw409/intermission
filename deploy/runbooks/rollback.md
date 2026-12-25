@@ -11,7 +11,7 @@ deploy/release.sh <previous-sha>  # same command as a deploy: up, /healthz, smok
 - **Going back pauses the automatic deploys**, or the next one would undo it. Once the fix is on
   `main`, delete `deploy/auto-release.paused` (`deploy.md`, "Paused").
 - Exit 75 after 2 minutes: another operation holds the lock, for example an automatic deploy
-  (`cat deploy/ops.lock`). Run it again when that has finished.
+  (`sudo -u deploy cat deploy/ops.lock`). Run it again when that has finished.
 - The previous images are still on the host (nothing prunes `intermission-*` images).
   If they were removed, `release.sh` rebuilds them from git (~10 min).
 - Database: migrations only add, so the older recs-api runs against the newer schema. Never

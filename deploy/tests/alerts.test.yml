@@ -322,7 +322,7 @@ tests:
         exp_alerts:
           - exp_labels: { severity: warn, task: image_check }
             exp_annotations:
-              summary: 'Image signatures could not be checked for an hour; the release is waiting'
+              summary: 'The last check of a release''s image signatures got no answer, over an hour ago; nothing was deployed'
               runbook: deploy/runbooks/deploy.md
       - eval_time: 70m
         alertname: ImageVerifyRefused

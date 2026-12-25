@@ -24,7 +24,7 @@ echo "database restore" | sudo -u deploy tee -a deploy/auto-release.paused
 systemctl is-active intermission-auto-release.service      # wait until it is not "activating"
 sudo systemctl stop intermission-nightly.timer intermission-restore-drill.timer
 systemctl is-active intermission-nightly.service intermission-restore-drill.service   # both "inactive"
-cat deploy/ops.lock 2>/dev/null; flock -n deploy/ops.lock true && echo "lock free"     # no script running
+sudo -u deploy cat deploy/ops.lock; sudo -u deploy flock -n deploy/ops.lock true && echo "lock free"   # no script running
 ```
 
 Then restore:
@@ -38,7 +38,7 @@ $c stop api                                                       # nothing may 
 $c run --rm --no-deps backup backup --db /srv/data/db/app.db --dir /srv/data/backups/pre-restore
 $c run --rm --no-deps backup restore --force \
     --from /srv/data/backups/daily/app-2026-11-09.db --db /srv/data/db/app.db
-deploy/release.sh "$(sed -n 's/^TAG=//p' deploy/.env)"            # start api again + smoke test
+deploy/release.sh "$(sudo -u deploy sed -n 's/^TAG=//p' deploy/.env)"   # start api again + smoke test
 deploy/backup.sh                                                  # first backup of the restored db
 sudo systemctl start intermission-nightly.timer intermission-restore-drill.timer
 sudo -u deploy cat deploy/auto-release.paused                     # only your line? then:

@@ -192,7 +192,9 @@ After an ImageVerifyRefused alert:
 3. Otherwise treat it as a possible compromise of the registry or of CI. Do not deploy that
    commit, do not build it locally to "get around" the check, and look at the `release` run for
    that commit (its job summary lists the index digests it signed) against what GHCR serves.
-4. A release that verifies its images clears the alert.
+4. A release that verifies its images clears the alert: finish with `deploy/release.sh` without a
+   SHA, which always verifies. `fetch-images.sh` by hand does not clear it, and neither does
+   `release.sh <sha>` when the images are already loaded.
 
 With a SHA, images already loaded on the host (`intermission-<name>:<sha>` exists) are deployed
 without re-verification (with no SHA they are verified again): only the docker group, which is root-equivalent, can load them.
@@ -209,7 +211,8 @@ proxies. Its build steps run on Docker's default bridge, which the host firewall
 After an ImageVerifyUnavailable alert (no answer for an hour, exit 4): nothing was deployed. Run
 `deploy/fetch-images.sh <sha>` by hand to see the error. If Sigstore's status page shows no outage,
 the host firewall may be blocking cosign ("cosign's network" below). If neither explains it, treat it
-like a refusal: someone who controls the network can block the check to hide a bad image.
+like a refusal: someone who controls the network can block the check to hide a bad image. Finish with
+`deploy/release.sh` without a SHA: a check that gets an answer clears the alert.
 
 ### Local builds under the host firewall
 
@@ -448,6 +451,18 @@ deploy/release.sh --list; sudo -u deploy grep ^TAG= deploy/.env   # what runs no
 # clears the mark. Until a release has passed its smoke test, the next tick pauses again.
 sudo -u deploy rm deploy/auto-release.paused
 ```
+
+If that release stops with "the checkout has local changes" and nobody edited it, the last one died
+while git was replacing files. As the deploy user (`sudo -u deploy -H bash`), in the repo root:
+
+```bash
+git status                       # files of another version; anything you want to keep?
+rm -f .git/index.lock            # only if no git is running (pgrep git)
+git checkout --force HEAD        # put the tracked files back
+```
+
+Files the new version adds may be left behind untracked, and a later release then refuses and
+names them: move those away. Then run `deploy/release.sh <running sha>` again.
 
 The next tick then deploys the newest green commit, so after a rollback merge the fix to `main`
 first. To pause by hand: `echo "reason" | sudo -u deploy tee -a deploy/auto-release.paused`. A

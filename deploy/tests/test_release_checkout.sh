@@ -129,6 +129,7 @@ case "$a" in
     exit 0 ;;
   *" --profile monitoring ps -a -q "*) printf '%064x\n' "$(cat "$STUB_LOG.recreated" 2>/dev/null || echo 0)" ;;
   *" --profile monitoring up -d "*)
+    [[ -z "${STUB_KILL_MON:-}" ]] || kill -KILL "$(sed -n 's/.* pid \([0-9]*\) .*/\1/p' "$RECS_LOCK_FILE")"
     [[ -z "${STUB_MON_UP_FAIL:-}" ]] || exit 1
     [[ "$a" != *" --force-recreate "* ]] || echo $(( $(cat "$STUB_LOG.recreated" 2>/dev/null || echo 0) + 1 )) > "$STUB_LOG.recreated" ;;
   *" up -d "*) echo "up $(tag) $(cat "$STUB_REPO/deploy/compose.yaml") head=$(git -C "$STUB_REPO" rev-parse --short=7 HEAD)" >> "$STUB_LOG"
@@ -421,7 +422,11 @@ host
 rel "$B" -- STUB_MON=1 STUB_SMOKE_FAIL="$b"
 [[ $rc -ne 0 ]] && ! grep -q -- '--profile monitoring up' "$tmp/log.docker" && ok "failed release: not refreshed" || bad "rc=$rc docker: $(cat "$tmp/log.docker")"
 host
+rel "$B" -- STUB_MON=1 STUB_KILL_MON=1
+[[ $rc -ne 0 && -e "$unfinished" ]] && ok "killed during the refresh: marked unfinished" || bad "rc=$rc $(cat "$unfinished" 2>/dev/null)"
+host
 rel "$B" -- STUB_MON=1 STUB_MON_UP_FAIL=1
+[[ ! -e "$unfinished" ]] && ok "refresh failed: the release itself is finished" || bad "still marked"
 [[ $rc -ne 0 ]] && ok "refresh failed: exit non-zero" || bad "exit 0: $out"
 [[ "$(head_)" == "$B" && "$(tag_)" == "$b" ]] && ok "the release stays (no rollback)" || bad "head=$(head_) TAG=$(tag_)"
 grep -q "^$b " "$tmp/history" && ok "recorded in the history" || bad "history: $(cat "$tmp/history" 2>/dev/null)"

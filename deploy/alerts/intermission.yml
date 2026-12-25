@@ -111,7 +111,7 @@ groups:
           summary: 'A release was refused: its published images failed signature verification'
           runbook: deploy/runbooks/deploy.md
 
-      # The signatures of a release's images could not be checked, again and again for an hour:
+      # The signatures of a release's images could not be checked, and no check since has got an answer:
       # Sigstore is down, the host firewall blocks cosign, or someone blocks the check to hide a bad
       # image. Nothing was deployed. Clears when a release gets an answer.
       - alert: ImageVerifyUnavailable
@@ -119,7 +119,7 @@ groups:
         for: 1h
         labels: { severity: warn }
         annotations:
-          summary: 'Image signatures could not be checked for an hour; the release is waiting'
+          summary: 'The last check of a release''s image signatures got no answer, over an hour ago; nothing was deployed'
           runbook: deploy/runbooks/deploy.md
 
       # The serving artifact loads, but the training code (lib.sh TRAINING_PATHS) differs between
