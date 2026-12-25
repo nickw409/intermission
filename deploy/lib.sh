@@ -398,42 +398,58 @@ wait_healthy() {
 # rule's object has "name" right before "query"; a group's has "file" instead).
 alert_names() {
   local json
-  json="$(curl -fs --max-time 3 'http://127.0.0.1:9090/api/v1/rules?type=alert')" || return 1
+  json="$(curl -q -fs --noproxy '*' --max-time 3 'http://127.0.0.1:9090/api/v1/rules?type=alert')" || return 1
   { grep -o '"name":"[^"]*","query"' <<<"$json" || true; } | sed 's/^"name":"\(.*\)","query"$/\1/' | sort -u
 }
 
-# refresh_monitoring FROM TO: after a release from commit FROM (empty if unknown) to TO, whose
-# files are checked out, bring a running monitoring profile in line with them (#190). release.sh
-# restarts only caddy, api and model; Prometheus and Alertmanager read their config and rules
-# only when they start, and a checkout replaces those files with new ones, so a running container
-# keeps the old ones. So: `--profile monitoring up -d` (starts new services, recreates changed
-# ones), then recreate Prometheus and Alertmanager when deploy/monitoring/ or deploy/alerts/
-# changed, then wait (RECS_MONITORING_WAIT seconds, default 90) until Prometheus reports exactly
-# the alerts of TO's deploy/alerts/*.yml. Returns non-zero, saying why, if any step fails.
-# Nothing happens if Prometheus is not running (the profile is optional).
+# rule_file_alerts DIR: the alert names in DIR/*.yml, one per line, sorted. Each rule is written
+# `- alert: Name` on a line of its own; deploy/tests/check_compose.py holds the files to that.
+rule_file_alerts() {
+  { cat "$1"/*.yml 2>/dev/null || true; } \
+    | sed -nE 's/^[[:space:]]*-[[:space:]]+alert:[[:space:]]+([A-Za-z_][A-Za-z0-9_]*)[[:space:]]*$/\1/p' | sort -u
+}
+
+# refresh_monitoring: after a successful release, whose files are checked out, bring a running
+# monitoring profile in line with them (#190). release.sh restarts only caddy, api and model;
+# Prometheus and Alertmanager read their config and rules only when they start, and a checkout
+# replaces those files with new ones, so a running container keeps the old ones. Which files a
+# running one has cannot be told from the previous release (it may have missed a refresh), so
+# every release recreates both: `--profile monitoring up -d` (starts new services, recreates
+# changed ones), then `--force-recreate prometheus alertmanager`, then wait
+# (RECS_MONITORING_WAIT seconds, default 180) until both run, Alertmanager is ready and
+# Prometheus reports exactly the alerts of deploy/alerts/*.yml. Returns non-zero, saying why, if
+# any step fails. Nothing happens if Prometheus is neither running nor restarting (the profile is
+# optional; a stopped one was stopped on purpose).
 refresh_monitoring() {
-  local from="$1" to="$2" running want got diff deadline
-  running=" $(compose --profile monitoring ps --status running --services 2>/dev/null | tr '\n' ' ') "
-  if [[ "$running" != *" prometheus "* ]]; then
+  local wait="${RECS_MONITORING_WAIT:-180}" present running want got diff deadline
+  [[ "$wait" =~ ^[0-9]+$ ]] || { log "RECS_MONITORING_WAIT must be a number of seconds, not '$wait'"; return 1; }
+  present="$(compose --profile monitoring ps --status running --status restarting --services)" \
+    || { log "docker compose --profile monitoring ps failed: monitoring not refreshed"; return 1; }
+  if [[ " $(tr '\n' ' ' <<<"$present") " != *" prometheus "* ]]; then
     log "the monitoring profile is not running: not refreshed"
     return 0
   fi
+  log "recreating Prometheus and Alertmanager with this commit's config and rules"
   compose --profile monitoring up -d || { log "docker compose --profile monitoring up -d failed"; return 1; }
-  if [[ -z "$from" ]] || ! git_repo diff --quiet "$from" "$to" -- deploy/monitoring deploy/alerts; then
-    log "monitoring config or alert rules changed: recreating Prometheus and Alertmanager"
-    compose --profile monitoring up -d --force-recreate --no-deps prometheus alertmanager \
-      || { log "recreating Prometheus and Alertmanager failed"; return 1; }
-  fi
-  want="$(cat "$DEPLOY_DIR"/alerts/*.yml 2>/dev/null | sed -n 's/^ *- alert: *\([A-Za-z0-9_]*\).*/\1/p' | sort -u)"
-  deadline=$((SECONDS + ${RECS_MONITORING_WAIT:-90}))
+  compose --profile monitoring up -d --force-recreate --no-deps prometheus alertmanager \
+    || { log "recreating Prometheus and Alertmanager failed"; return 1; }
+  want="$(rule_file_alerts "$DEPLOY_DIR/alerts")"
+  deadline=$((SECONDS + wait))
   while :; do
-    if got="$(alert_names)"; then
-      diff="$({ diff <(printf '%s\n' "$want") <(printf '%s\n' "$got") || true; } | sed -n 's/^< /missing /p; s/^> /extra /p' | paste -sd' ')"
-      [[ -n "$diff" ]] || { log "Prometheus has this commit's $(grep -c . <<<"$want") alert rules"; return 0; }
-    else
+    running=" $(compose --profile monitoring ps --status running --services 2>/dev/null | tr '\n' ' ') "
+    if [[ "$running" != *" prometheus "* || "$running" != *" alertmanager "* ]]; then
+      diff="Prometheus and Alertmanager are not both running"
+    elif ! curl -q -fs --noproxy '*' -o /dev/null --max-time 3 'http://127.0.0.1:9093/-/ready'; then
+      diff="Alertmanager is not ready (http://127.0.0.1:9093/-/ready)"
+    elif ! got="$(alert_names)"; then
       diff="no answer from http://127.0.0.1:9090"
+    else
+      diff="$({ diff <(printf '%s\n' "$want") <(printf '%s\n' "$got") || true; } \
+        | sed -n 's/^< /missing /p; s/^> /extra /p' | paste -sd' ' | tr -cd '[:alnum:]_ :-')"
+      [[ -n "$diff" ]] || { log "monitoring runs this commit's files: Prometheus has its $(grep -c . <<<"$want" || true) alert rules"; return 0; }
+      diff="Prometheus does not run this commit's alert rules: $diff"
     fi
-    (( SECONDS < deadline )) || { log "Prometheus does not run this commit's alert rules: $diff"; return 1; }
+    (( SECONDS < deadline )) || { log "monitoring not refreshed within $wait s: $diff"; return 1; }
     sleep 3
   done
 }

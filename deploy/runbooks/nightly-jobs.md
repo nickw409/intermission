@@ -24,8 +24,8 @@ for the `JobFailed` and `NightlyJobStale` alerts. A monthly timer runs
 `deploy/restore-drill.sh` (status file `intermission_job_restore_drill.prom`; alerts `JobFailed` and
 `RestoreDrillStale` after 35 days without a pass). `JobFailed` for task `monitoring_reload` is not
 a nightly job: `release.sh` could not bring the monitoring profile up to the deployed commit
-(`deploy.md`, step 10); recreate Prometheus by hand (`monitoring.md`, step 6), and the next
-release that refreshes it clears the alert.
+(`deploy.md`, step 10); recreate Prometheus and Alertmanager by hand (`monitoring.md`, step 6),
+and the next release whose refresh succeeds clears the alert.
 
 ## Install the timers (once)
 

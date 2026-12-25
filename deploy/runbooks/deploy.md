@@ -86,12 +86,16 @@ host firewall").
 8. runs `deploy/smoke.sh` (healthz, SPA headers, login as the smoke account, `/api/me`,
    `/api/recommend`, logout),
 9. records the SHA in `deploy/history` (last 5),
-10. if the `monitoring` profile runs: `--profile monitoring up -d` (new or changed monitoring
-    services start), recreates Prometheus and Alertmanager when `deploy/monitoring/` or
-    `deploy/alerts/` changed (they read their files only at start), and waits up to 90 s until
-    Prometheus reports exactly the commit's alert rules. If that fails, the release stays (the
-    site is fine), job status `monitoring_reload` goes to 1 (`JobFailed`) and the exit code is
-    non-zero: recreate Prometheus by hand (`monitoring.md`, step 6),
+10. if the `monitoring` profile runs (Prometheus running or restarting): `--profile monitoring
+    up -d` (new or changed monitoring services start), then recreates Prometheus and
+    Alertmanager, on every release (they read their files only at start, and whether a running
+    one has the files of the previous release cannot be known), and waits up to 180 s
+    (`RECS_MONITORING_WAIT`) until both run, Alertmanager is ready and Prometheus reports
+    exactly the commit's alert rules. If that fails, the release stays (the site is fine), job
+    status `monitoring_reload` goes to 1 and the exit code is non-zero: recreate them by hand
+    (`monitoring.md`, step 6). `JobFailed` reports it only if Prometheus and Alertmanager run
+    and Prometheus has the rules of this commit or later; the exit code always does. A stopped
+    profile is left alone, and so is a running Grafana (`dashboards`),
 11. notes whether the serving artifact was trained by older training code (see below).
 
 Step 10 arrived with the commit that added it: the first release onto that commit still runs

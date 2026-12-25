@@ -101,7 +101,7 @@ esac
 [[ "$1" == compose ]] || exit 0
 a=" $* "
 case "$a" in
-  *" ps --status running --services "*)
+  *" ps "*" --services "*)
     [[ -n "${STUB_MON:-}" && "$a" == *" --profile monitoring "* ]] && printf '%s\n' prometheus alertmanager
     exit 0 ;;
   *" --profile monitoring up -d "*) [[ -z "${STUB_MON_UP_FAIL:-}" ]] || exit 1 ;;
