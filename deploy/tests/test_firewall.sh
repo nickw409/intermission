@@ -313,7 +313,35 @@ counter() {
 
 printf 'nameserver 127.0.0.53\nnameserver 192.168.77.1\nnameserver fd77::1%%up0\n' >"$tmp/resolv.conf"
 export RECS_FW_RESOLV_CONF="$tmp/resolv.conf" RECS_FW_STATE="$tmp/state.nft"
+export RECS_FW_METRICS_DIR="$tmp/metrics"
 fw() { "$here/firewall.sh" "$@"; }
+# metric NAME: its value in the status file node-exporter reads (empty if missing).
+metric() { sed -n "s/^$1 //p" "$RECS_FW_METRICS_DIR/intermission_firewall.prom" 2>/dev/null || true; }
+# status WANT_LOADED WANT_APPLY_STATUS WHAT: check the status file after a command.
+status() {
+	local loaded apply ts now
+	loaded="$(metric intermission_firewall_loaded)"
+	apply="$(metric intermission_firewall_last_apply_status)"
+	ts="$(metric intermission_firewall_last_run_timestamp_seconds)"
+	now="$(date +%s)"
+	[[ $loaded == "$1" ]] && ok "$3: loaded $loaded" || bad "$3: intermission_firewall_loaded is '$loaded', want $1"
+	[[ $apply == "$2" ]] && ok "$3: apply status $apply" || bad "$3: last_apply_status is '$apply', want $2"
+	[[ $ts =~ ^[0-9]+$ ]] && ((now - ts >= 0 && now - ts < 60)) && ok "$3: timestamp fresh" ||
+		bad "$3: last_run_timestamp is '$ts', now $now"
+}
+# repaired WHAT: the last apply recorded a repair just now; not_repaired WHAT: the repair
+# timestamp is still REPAIR_TS (the value before the command).
+repair_ts() { metric intermission_firewall_last_repair_timestamp_seconds; }
+repaired() {
+	local ts now
+	ts="$(repair_ts)" now="$(date +%s)"
+	[[ $ts =~ ^[0-9]+$ ]] && ((ts > 0 && now - ts >= 0 && now - ts < 60)) && ok "$1: repair recorded" ||
+		bad "$1: last_repair_timestamp is '$ts', now $now"
+}
+not_repaired() {
+	[[ "$(repair_ts)" == "$REPAIR_TS" ]] && ok "$1: no repair recorded" ||
+		bad "$1: last_repair_timestamp moved from '$REPAIR_TS' to '$(repair_ts)'"
+}
 
 echo "== baseline: every target is reachable without the firewall"
 check_all baseline "$CASES"
@@ -326,6 +354,21 @@ fi
 echo "== apply"
 fw apply >"$tmp/out" 2>&1 && ok "exit 0" || { bad "apply failed: $(cat "$tmp/out")"; exit 1; }
 fw check && ok "check: loaded" || bad "check failed after apply"
+status 1 0 "apply"
+# apply's own temporary ruleset file is gone afterwards, also after a refused apply.
+mkdir "$tmp/tmpd"
+TMPDIR="$tmp/tmpd" fw apply >/dev/null 2>&1
+TMPDIR="$tmp/tmpd" RECS_FW_TAILSCALE_PORT=99999 fw apply >/dev/null 2>&1 || true
+TMPDIR="$tmp/tmpd" RECS_FW_EXTRA_BLOCK=bogus fw apply >/dev/null 2>&1 || true
+[[ -z "$(ls -A "$tmp/tmpd")" ]] && ok "apply leaves no temporary file" || bad "left in TMPDIR: $(ls -A "$tmp/tmpd")"
+fw apply >/dev/null 2>&1
+[[ "$(repair_ts)" == 0 ]] && ok "first apply: repair timestamp 0" || bad "first apply: last_repair_timestamp is '$(repair_ts)'"
+f="$RECS_FW_METRICS_DIR/intermission_firewall.prom"
+[[ "$(stat -c '%u %a' "$RECS_FW_METRICS_DIR")" == "0 755" ]] && ok "status dir root 0755" ||
+	bad "status dir is $(stat -c '%u %a' "$RECS_FW_METRICS_DIR")"
+[[ "$(stat -c '%u %a' "$f")" == "0 644" ]] && ok "status file root 0644" || bad "status file is $(stat -c '%u %a' "$f")"
+left="$(cd "$RECS_FW_METRICS_DIR" && shopt -s nullglob dotglob && echo *)"
+[[ $left == intermission_firewall.prom ]] && ok "no temporary files left" || bad "files in the status dir: $left"
 check_all firewall "$CASES"
 if ((FWTEST_REAL_ROOT)); then
 	check_all firewall "$NOBODY_CASES"
@@ -371,6 +414,7 @@ echo "== apply again: unchanged, counters kept"
 before="$(counter container_to_lan)"
 out="$(fw apply 2>&1)"
 grep -q unchanged <<<"$out" && ok "second apply is a no-op" || bad "second apply re-applied: $out"
+REPAIR_TS=0 not_repaired "unchanged apply"
 [[ "$(counter container_to_lan)" == "$before" ]] && ok "counters kept" || bad "counters reset"
 
 echo "== a tampered table is repaired"
@@ -379,6 +423,27 @@ rc=0; run_probe api tcp 192.168.77.1 80 || rc=$?
 ((rc == 0)) && ok "tampering opened the path (control)" || bad "flush did not open the path: rc=$rc"
 out="$(fw apply 2>&1)"
 grep -q applied <<<"$out" && ok "apply re-applied" || bad "apply after tampering: $out"
+repaired "flushed chain"
+# Each case starts from an old repair time, so "recorded" means this apply recorded it.
+old_repair() { sed -i 's/^\(intermission_firewall_last_repair_timestamp_seconds\) .*/\1 1/' "$RECS_FW_METRICS_DIR/intermission_firewall.prom"; }
+old_repair
+nft delete table inet intermission_fw
+fw apply >/dev/null 2>&1
+repaired "deleted table"
+# Deleted, and the settings changed before the next run: still a repair (the live table is not
+# what was loaded, whatever the new ruleset).
+old_repair
+nft delete table inet intermission_fw
+RECS_FW_EXTRA_BLOCK="203.0.113.99/32" fw apply >/dev/null 2>&1
+repaired "deleted table, then new settings"
+fw apply >/dev/null 2>&1
+# Flushed, and the next apply is refused (a bad setting): the tampering is still recorded.
+old_repair
+nft flush chain inet intermission_fw from_containers
+RECS_FW_TAILSCALE_PORT=99999 fw apply >/dev/null 2>&1 && bad "bad port accepted" || true
+repaired "flushed chain, then a refused apply"
+fw apply >/dev/null 2>&1
+REPAIR_TS="$(repair_ts)"
 rc=0; run_probe api tcp 192.168.77.1 80 || rc=$?
 ((rc == 1)) && ok "api -> router:80 blocked again" || bad "api -> router:80 rc=$rc after repair"
 
@@ -388,13 +453,35 @@ for bad_env in 'RECS_FW_DNS=1.2.3.4;drop' 'RECS_FW_DNS=0.0.0.0/0' 'RECS_FW_EXTRA
 	'RECS_FW_TAILSCALE_PORT=99999' 'RECS_FW_EGRESS_BRIDGE=br-"x"' 'RECS_FW_ALERT_BRIDGE=br-"x"' \
 	'RECS_FW_ALERT_BRIDGE=br-intm-alerts-too-long' 'RECS_FW_ALERT_BRIDGE=' \
 	'RECS_FW_ALERT_BRIDGE=br-intm-egress' 'RECS_FW_EGRESS_BRIDGE=br-intm-verify' 'RECS_FW_ALERT_BRIDGE=br-intm-verify'; do
+	fw apply >/dev/null 2>&1 # a good apply first, so each case's status 1 is its own
 	if env "$bad_env" "$here/firewall.sh" apply >"$tmp/out" 2>&1; then bad "$bad_env accepted"
 	else ok "$bad_env refused"; fi
+	status 1 1 "$bad_env"
 done
 [[ "$(nft -s list table inet intermission_fw)" == "$before" ]] && ok "table unchanged" || bad "table changed"
+# A setting refused inside a nested step (resolvers, not render itself) is recorded too.
+fw apply >/dev/null 2>&1
+RECS_FW_DNS='0.0.0.0/0' fw apply >/dev/null 2>&1 && bad "RECS_FW_DNS=0.0.0.0/0 accepted" || ok "RECS_FW_DNS=0.0.0.0/0 refused"
+status 1 1 "refused resolver"
+
+echo "== a failing route lookup stops apply (no ruleset without the routed LAN)"
+mkdir "$tmp/fakebin"
+printf '%s\n' '#!/bin/sh' \
+	'case " $* " in *" route show "*) echo "ip: stubbed failure" >&2; exit 1 ;; esac' \
+	"exec $(command -v ip) \"\$@\"" >"$tmp/fakebin/ip"
+chmod 0755 "$tmp/fakebin/ip"
+fw apply >/dev/null 2>&1
+before="$(nft -s list table inet intermission_fw)"
+RECS_FW_EXTRA_BLOCK="203.0.113.10/32" PATH="$tmp/fakebin:$PATH" fw apply >"$tmp/out" 2>&1 &&
+	bad "apply succeeded although ip route failed: $(cat "$tmp/out")" || ok "apply failed"
+grep -q 'route failed' "$tmp/out" && ok "said why" || bad "no reason given: $(cat "$tmp/out")"
+[[ "$(nft -s list table inet intermission_fw)" == "$before" ]] && ok "table unchanged" || bad "table changed"
+status 1 1 "failed route lookup"
 
 echo "== RECS_FW_EXTRA_BLOCK (e.g. the house's public IP)"
 RECS_FW_EXTRA_BLOCK="203.0.113.10/32" fw apply >/dev/null 2>&1
+status 1 0 "apply after a refused one"
+not_repaired "changed settings"
 rc=0; run_probe api tcp 203.0.113.10 443 || rc=$?
 ((rc == 1)) && ok "api -> 203.0.113.10:443 now blocked" || bad "api -> 203.0.113.10:443 rc=$rc"
 fw apply >/dev/null 2>&1
@@ -402,13 +489,49 @@ fw apply >/dev/null 2>&1
 echo "== status, remove, check"
 out="$(fw status)"
 grep -q 'chain container_to_lan' <<<"$out" && ok "status lists the table" || bad "status"
+RECS_FW_TAILSCALE_PORT=99999 fw apply >/dev/null 2>&1 && bad "bad port accepted" || true
 fw remove >/dev/null && ok "remove exit 0" || bad "remove failed"
 nft list table inet intermission_fw >/dev/null 2>&1 && bad "table still loaded" || ok "table gone"
 [[ ! -e $RECS_FW_STATE && ! -e $RECS_FW_STATE.live ]] && ok "state files gone" || bad "state files left"
+status 0 1 "remove (keeps the failed apply's status)"
+not_repaired "remove"
 fw check 2>/dev/null && bad "check passed without the table" || ok "check fails without the table"
 rc=0; run_probe api tcp 192.168.77.1 80 || rc=$?
 ((rc == 0)) && ok "api -> router:80 open again" || bad "api -> router:80 rc=$rc after remove"
 fw apply >/dev/null 2>&1 && ok "apply after remove" || bad "apply after remove failed"
+status 1 0 "apply after remove"
+not_repaired "apply after remove"
+
+echo "== apply and remove take a lock: a second one waits for the first"
+python3 - "$RECS_FW_STATE.lock" 10 <<'PY' &
+import fcntl, sys, time
+f = open(sys.argv[1], "a")
+fcntl.flock(f, fcntl.LOCK_EX)
+time.sleep(float(sys.argv[2]))
+PY
+holder=$!
+sleep 1
+REPAIR_TS="$(repair_ts)"
+RECS_FW_LOCK_WAIT=1 fw apply >"$tmp/out" 2>&1 && bad "apply ran while the lock was held" || ok "apply refused while the lock was held"
+grep -q 'another intermission-firewall' "$tmp/out" && ok "said why" || bad "no reason: $(cat "$tmp/out")"
+RECS_FW_LOCK_WAIT=1 fw remove >"$tmp/out" 2>&1 && bad "remove ran while the lock was held" || ok "remove refused while the lock was held"
+nft list table inet intermission_fw >/dev/null 2>&1 && ok "table still loaded" || bad "remove deleted the table without the lock"
+RECS_FW_LOCK_WAIT=30 fw apply >"$tmp/out" 2>&1 && ok "a waiting apply runs once the lock is free" ||
+	bad "waiting apply: $(cat "$tmp/out")"
+kill -0 "$holder" 2>/dev/null && bad "apply ran before the holder let go" || ok "it waited for the holder"
+grep -q unchanged "$tmp/out" && ok "nothing to repair" || bad "apply after the lock: $(cat "$tmp/out")"
+wait "$holder" || true
+
+echo "== status file: a bad directory is never written through, and never fails apply"
+mkdir "$tmp/elsewhere"
+ln -s "$tmp/elsewhere" "$tmp/mlink"
+RECS_FW_METRICS_DIR="$tmp/mlink" fw apply >"$tmp/out" 2>&1 && ok "apply exit 0 with a symlinked status dir" ||
+	bad "apply failed with a symlinked status dir: $(cat "$tmp/out")"
+[[ -z "$(ls -A "$tmp/elsewhere")" ]] && ok "nothing written through the symlink" || bad "wrote through the symlink: $(ls -A "$tmp/elsewhere")"
+grep -q 'could not write' "$tmp/out" && ok "warned" || bad "no warning: $(cat "$tmp/out")"
+printf 'x\n' >"$tmp/mfile"
+RECS_FW_METRICS_DIR="$tmp/mfile" fw apply >"$tmp/out" 2>&1 && ok "apply exit 0 when the status dir is a file" ||
+	bad "apply failed when the status dir is a file: $(cat "$tmp/out")"
 
 echo "== default resolver files: Tailscale's backup is read (MagicDNS)"
 # A copy of /etc bind-mounted over it, private to this mount namespace, so the script's own

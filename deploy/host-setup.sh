@@ -31,7 +31,7 @@
 #   4. The two alert URLs in data/ops/alerting/: it offers a new ntfy topic for you to subscribe
 #      to, and reads the Healthchecks.io ping URL without echoing it. Both are written by the
 #      deploy user (0640, group 10005: only Alertmanager reads them), never passed as arguments.
-#   5. The monitoring profile is up (Prometheus, Alertmanager, node-exporter) and Alertmanager's
+#   5. The monitoring profile is up (Prometheus, Alertmanager, node-exporter, firewall-exporter) and Alertmanager's
 #      network is on its named bridge.
 #   6. The host firewall: nftables installed (after apt-get update), the stock nftables.service
 #      not enabled (its /etc/nftables.conf flushes Docker's rules);
@@ -381,10 +381,11 @@ step "5. monitoring profile"
 mon_running() {
   local running
   running=" $(compose --profile monitoring ps --status running --services 2>/dev/null | tr '\n' ' ') "
-  [[ "$running" == *" prometheus "* && "$running" == *" alertmanager "* && "$running" == *" node-exporter "* ]]
+  [[ "$running" == *" prometheus "* && "$running" == *" alertmanager "* && "$running" == *" node-exporter "* \
+     && "$running" == *" firewall-exporter "* ]]
 }
 if mon_running && bridge_up "$alert"; then
-  done_ "Prometheus, Alertmanager and node-exporter run; Alertmanager's network is on $alert"
+  done_ "Prometheus, Alertmanager, node-exporter and firewall-exporter run; Alertmanager's network is on $alert"
 elif [[ "$mode" == check ]]; then
   todo "the monitoring profile is not running, or no interface ${alert:-$DEFAULT_ALERT}"
 else

@@ -148,7 +148,7 @@ case "$a" in
   *" ps -q alertmanager "*) [[ -e "$STUB/mon_running" ]] && echo cid-am ;;
   *" ps --status running --services "*)
     [[ -e "$STUB/api_running" ]] && printf '%s\n' caddy api model
-    [[ -e "$STUB/mon_running" && "$a" == *" --profile monitoring "* ]] && printf '%s\n' prometheus alertmanager node-exporter ;;
+    [[ -e "$STUB/mon_running" && "$a" == *" --profile monitoring "* ]] && { printf '%s\n' prometheus alertmanager node-exporter; [[ -n ${STUB_NO_FWEXP:-} ]] || echo firewall-exporter; } ;;
 esac
 exit 0
 EOF
@@ -332,6 +332,9 @@ out="$(setup </dev/null 2>&1)" && ok "exit 0 with no answers" || bad "exit non-z
 [[ "$before" == "$(snap)" ]] && ok "no file changed" || bad "changed: $(diff <(echo "$before") <(snap))"
 grep -Eq "$changing" "$S/log" && bad "ran: $(grep -E "$changing" "$S/log")" || ok "no changing command run"
 out="$(setup --check </dev/null 2>&1)" && ok "--check: exit 0 when everything is done" || bad "--check exit non-zero: $out"
+# A monitoring profile started from an older commit has no firewall-exporter: not done.
+out="$(STUB_NO_FWEXP=1 setup --check </dev/null 2>&1)" && bad "no firewall-exporter: exit 0" || ok "no firewall-exporter: exit non-zero"
+grep -q 'monitoring profile is not running' <<<"$out" && ok "no firewall-exporter: reported" || bad "no firewall-exporter: $out"
 
 echo "== a firewall that differs from the commit: diff shown, 'n' keeps it"
 echo "# local edit" >> /usr/local/sbin/intermission-firewall
