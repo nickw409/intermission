@@ -8,7 +8,8 @@
 #   - check_artifact: exit codes, the old-image skip and fail-closed start errors (compose stubbed)
 #   - .env.example's TAG is lib.sh's TAG_PLACEHOLDER (release.sh reads it as nothing deployed yet)
 #   - run_as_deploy_user: re-runs the command as the deploy user only when Docker refuses with
-#     "permission denied" and that user exists and is not the caller (docker and sudo stubbed)
+#     "permission denied" and that user exists and is not the caller (docker and sudo stubbed);
+#     started as root (sudo deploy/release.sh), re-runs as the deploy user whenever one exists
 #
 #   deploy/tests/test_lib.sh
 # ok/bad always succeed, so `cond && ok || bad` is a safe if-then-else; snippets passed to
@@ -172,7 +173,9 @@ echo "== run_as_deploy_user"
 mkdir -p "$tmp/rbin"
 # Stubs. docker: `docker version` prints $STUB_INFO_OUT on stderr (as Docker does) and exits
 # $STUB_INFO_RC. sudo: prints each argument in brackets, so argument boundaries show. id: the
-# caller is $STUB_ME; only user $STUB_USER exists, with uid $STUB_UID and groups $STUB_GROUPS.
+# caller is $STUB_ME with uid $STUB_MYUID (default 1000, not root); only user $STUB_USER exists,
+# with uid $STUB_UID and groups $STUB_GROUPS. stat -c %U: the checkout belongs to $STUB_OWNER
+# (default root); stat -c %u: uid $STUB_OWNER_UID (0 if the owner is root, else 1002).
 cat > "$tmp/rbin/docker" <<'EOF'
 #!/usr/bin/env bash
 [[ -n "${STUB_INFO_OUT:-}" ]] && printf '%s\n' "$STUB_INFO_OUT" >&2
@@ -181,22 +184,34 @@ EOF
 cat > "$tmp/rbin/sudo" <<'EOF'
 #!/usr/bin/env bash
 printf 'SUDO'; printf ' [%s]' "$@"; echo
+exit "${STUB_SUDO_RC:-0}"
 EOF
 cat > "$tmp/rbin/id" <<'EOF'
 #!/usr/bin/env bash
 case "$*" in
   -un) echo "${STUB_ME:-admin}" ;;
+  -u) echo "${STUB_MYUID:-1000}" ;;
   "-u -- ${STUB_USER:-deploy}") echo "${STUB_UID:-1001}" ;;
   "-nG -- ${STUB_USER:-deploy}") echo "${STUB_GROUPS:-deploy docker}" ;;
   *) exit 1 ;;
 esac
 EOF
-chmod +x "$tmp/rbin/docker" "$tmp/rbin/sudo" "$tmp/rbin/id"
+cat > "$tmp/rbin/stat" <<'EOF'
+#!/usr/bin/env bash
+[[ "$1 $2" == "-c %U" ]] && { echo "${STUB_OWNER:-root}"; exit 0; }
+[[ "$1 $2" == "-c %u" ]] && { [[ "${STUB_OWNER:-root}" == root ]] && echo 0 || echo "${STUB_OWNER_UID:-1002}"; exit 0; }
+exec /usr/bin/stat "$@"
+EOF
+chmod +x "$tmp/rbin/docker" "$tmp/rbin/sudo" "$tmp/rbin/id" "$tmp/rbin/stat"
 denied='permission denied while trying to connect to the docker API at unix:///var/run/docker.sock'
+# Overrides of the caller's own shell that a re-run refuses are dropped first (lib.sh's own list),
+# so a developer shell that exports one does not fail these cases.
+scrub=(-u DOCKER_HOST -u DOCKER_CONTEXT -u RECS_DEPLOY_USER)
+for v in $(bash -c "source '$here/lib.sh'; dropped_overrides"); do scrub+=(-u "$v"); done
 # rad [VAR=value...]: run_as_deploy_user for a sample command (an argument with a space, an empty
 # one and an option); prints the output, "continued" if it returned, and "rc=N" on its own line.
 rad() {
-  env -u DOCKER_HOST -u DOCKER_CONTEXT -u RECS_DEPLOY_USER PATH="$tmp/rbin:$PATH" "$@" \
+  env "${scrub[@]}" PATH="$tmp/rbin:$PATH" "$@" \
     bash -c "source '$here/lib.sh'; run_as_deploy_user /x/deploy/release.sh 'a b' '' --no-rollback; echo continued" 2>&1
   echo "rc=$?"
 }
@@ -211,7 +226,7 @@ out="$(rad STUB_INFO_RC=1 STUB_INFO_OUT="$denied")"
 grep -qxF "$sudo_line" <<<"$out" && ! grep -qx continued <<<"$out" \
   && ok "permission denied: re-runs the same command, arguments intact, as deploy" || bad "re-run case: $out"
 # build.sh does the same from an admin shell (the lift steps in deploy.md run it there).
-out="$(env -u DOCKER_HOST -u DOCKER_CONTEXT -u RECS_DEPLOY_USER PATH="$tmp/rbin:$PATH" STUB_INFO_RC=1 \
+out="$(env "${scrub[@]}" PATH="$tmp/rbin:$PATH" STUB_INFO_RC=1 \
   STUB_INFO_OUT="$denied" "$here/build.sh" --force HEAD 2>&1)"
 grep -qxF "SUDO [-u] [deploy] [-H] [--] [$here/build.sh] [--force] [HEAD]" <<<"$out" \
   && ok "build.sh: re-runs itself as deploy" || bad "build.sh re-run: $out"
@@ -227,9 +242,116 @@ expect_refused "already the deploy user: names the docker group" "add deploy to 
 expect_refused "no such deploy user: says so" "no user deploy on this host" STUB_USER=someone-else
 expect_refused "deploy user with uid 0: refused" "must not be root" STUB_UID=0
 expect_refused "deploy user outside the docker group: refused" "not in the docker group either" STUB_GROUPS=deploy
+expect_refused "deploy only in a docker-like group: refused" "not in the docker group either" STUB_GROUPS="deploy dockerroot"
 expect_refused "DOCKER_HOST set: stops instead of switching daemon" "DOCKER_HOST" DOCKER_HOST=tcp://elsewhere:2375
 expect_refused "DOCKER_CONTEXT set: stops" "DOCKER_CONTEXT" DOCKER_CONTEXT=other
 expect_refused "RECS_DEPLOY_USER not a user name: refused" "not a user name" RECS_DEPLOY_USER=-x
+# sudo resets the environment: an override the re-run would lose stops it instead (the drill's
+# RECS_ENV_FILE would otherwise become the real deploy/.env).
+expect_refused "RECS_* override would be dropped: refused, names it" "RECS_ENV_FILE" RECS_ENV_FILE=/x/env
+expect_refused "COMPOSE_PROJECT_NAME would be dropped: refused" "COMPOSE_PROJECT_NAME" COMPOSE_PROJECT_NAME=scratch
+expect_refused "TAG would be dropped: refused" "TAG" TAG=abc1234
+# Every name compose interpolates or smoke.sh reads from the environment would be dropped by the
+# re-run (the shell environment wins over deploy/.env): each one is refused.
+names="$(grep -oh '\${[A-Z_][A-Z0-9_]*' "$here"/compose*.yaml "$here/smoke.sh" | tr -d '${' | sort -u | grep -vx BASH_SOURCE)"
+missing=""
+for n in $names; do
+  out="$(rad STUB_INFO_RC=1 STUB_INFO_OUT="$denied" "$n=x")"
+  grep -qx 'rc=1' <<<"$out" && grep -q -- "$n" <<<"$out" && ! grep -q SUDO <<<"$out" || missing+=" $n"
+done
+[[ -n "$names" && -z "$missing" ]] && ok "every compose and smoke.sh variable is refused ($(wc -w <<<"$names") names)" \
+  || bad "not refused:${missing:- (no names found)}"
+
+echo "== run_as_deploy_user as root (sudo deploy/release.sh, #156)"
+# Root reaches Docker directly, so Docker's answer is not consulted: the stubbed docker succeeds.
+# The caller's own overrides are dropped first ($scrub, above).
+# radr [VAR=value...]: rad, as root.
+radr() {
+  env "${scrub[@]}" PATH="$tmp/rbin:$PATH" STUB_ME=root STUB_MYUID=0 STUB_INFO_RC=0 "$@" \
+    bash -c "source '$here/lib.sh'; run_as_deploy_user /x/deploy/release.sh 'a b' '' --no-rollback; echo continued" 2>&1
+  echo "rc=$?"
+}
+out="$(radr)"
+grep -qxF "$sudo_line" <<<"$out" && ! grep -qx continued <<<"$out" \
+  && ok "root, deploy user in the docker group: re-runs as deploy, arguments intact" || bad "root re-run: $out"
+grep -q "running as root; re-running as deploy" <<<"$out" && ok "root re-run logged" || bad "root re-run not logged: $out"
+out="$(radr STUB_USER=someone-else)"
+grep -qx continued <<<"$out" && grep -qx 'rc=0' <<<"$out" && ! grep -q SUDO <<<"$out" \
+  && ok "root, no deploy user (dev machine, drill): runs as root" || bad "root without deploy user: $out"
+out="$(radr STUB_USER=someone-else RECS_HISTORY_FILE=/x/h)"
+grep -qx continued <<<"$out" && ! grep -q SUDO <<<"$out" \
+  && ok "root, no deploy user, RECS_* overrides: runs as root with them" || bad "root drill overrides: $out"
+# expect_refused_root LABEL PATTERN [VAR=value...]: as root, exits 1 naming PATTERN, never sudo.
+expect_refused_root() {
+  local label="$1" pattern="$2"; shift 2
+  out="$(radr "$@")"
+  grep -qx 'rc=1' <<<"$out" && grep -q -- "$pattern" <<<"$out" && ! grep -q SUDO <<<"$out" \
+    && ! grep -qx continued <<<"$out" && ok "$label" || bad "$label: $out"
+}
+expect_refused_root "root, deploy user outside the docker group: refused, not run as root" \
+  "deploy is not in the docker group" STUB_GROUPS=deploy
+expect_refused_root "root, deploy user with uid 0: refused (no loop)" "must not be root" STUB_UID=0
+expect_refused_root "root, named RECS_DEPLOY_USER missing: refused" "no user ops on this host" \
+  RECS_DEPLOY_USER=ops STUB_USER=deploy
+expect_refused_root "root, RECS_* override would be dropped: refused, names it" "RECS_ENV_FILE" \
+  RECS_ENV_FILE=/x/env
+expect_refused_root "root, DOCKER_HOST set: refused" "DOCKER_HOST" DOCKER_HOST=tcp://elsewhere:2375
+expect_refused_root "root, DOCKER_CONTEXT set: refused" "DOCKER_CONTEXT" DOCKER_CONTEXT=other
+expect_refused_root "root, RECS_DATA_DIR override: refused, names it" "RECS_DATA_DIR" RECS_DATA_DIR=/x/d
+out="$(radr RECS_DATA_DIR=/x/d RECS_HISTORY_FILE=/x/h)"
+grep -q RECS_DATA_DIR <<<"$out" && grep -q RECS_HISTORY_FILE <<<"$out" && grep -qx 'rc=1' <<<"$out" \
+  && ok "root, two RECS_* overrides: both named" || bad "root two overrides: $out"
+expect_refused_root "root, deploy only in a docker-like group: refused" "not in the docker group" STUB_GROUPS="deploy dockerroot"
+expect_refused_root "root, RECS_DEPLOY_USER not a user name: refused" "not a user name" RECS_DEPLOY_USER=-x
+out="$(env "${scrub[@]}" PATH="$tmp/rbin:$PATH" STUB_ME=root STUB_MYUID=0 STUB_INFO_RC=0 STUB_SUDO_RC=7 \
+  bash -c "source '$here/lib.sh'; run_as_deploy_user /x/r; echo continued" 2>&1; echo "rc=$?")"
+grep -qx 'rc=7' <<<"$out" && ! grep -qx continued <<<"$out" \
+  && ok "root re-run: its exit status is the script's" || bad "root re-run status: $out"
+expect_refused_root "root, COMPOSE_FILE would be dropped: refused" "COMPOSE_FILE" COMPOSE_FILE=/x/c.yaml
+expect_refused_root "root, TAG would be dropped: refused" "TAG" TAG=abc1234
+# No user named deploy, but the checkout is someone's (a deploy user under another name): running
+# as root would leave root-owned files again, so it refuses and names the owner.
+expect_refused_root "root, no deploy user, checkout owned by ops: refused, names ops" "belongs to ops" \
+  STUB_USER=someone-else STUB_OWNER=ops
+expect_refused_root "root, no deploy user, checkout owner has no name: refused by uid" "belongs to" \
+  STUB_USER=someone-else STUB_OWNER=UNKNOWN STUB_OWNER_UID=4242
+out="$(radr STUB_USER=someone-else STUB_OWNER=ops RECS_RELEASE_CHECKOUT=off)"
+grep -qx continued <<<"$out" && ! grep -q SUDO <<<"$out" \
+  && ok "root, no deploy user, checkout not managed: runs as root" || bad "root checkout off: $out"
+out="$(radr RECS_DEPLOY_USER=ops STUB_USER=ops)"
+grep -qxF "SUDO [-u] [ops] [-H] [--] [/x/deploy/release.sh] [a b] [] [--no-rollback]" <<<"$out" \
+  && ok "root, RECS_DEPLOY_USER=ops: re-runs as ops" || bad "root RECS_DEPLOY_USER: $out"
+# The deploy user itself (Docker reachable): no re-run.
+out="$(rad STUB_ME=deploy STUB_MYUID=1001 STUB_INFO_RC=0)"
+grep -qx continued <<<"$out" && ! grep -q SUDO <<<"$out" && ok "deploy user: runs as is" || bad "deploy user case: $out"
+# release.sh itself, as root: re-runs itself as deploy before touching anything.
+out="$(env "${scrub[@]}" PATH="$tmp/rbin:$PATH" STUB_ME=root STUB_MYUID=0 "$here/release.sh" --no-rollback 'x y' 2>&1)"
+grep -qxF "SUDO [-u] [deploy] [-H] [--] [$here/release.sh] [--no-rollback] [x y]" <<<"$out" \
+  && ok "release.sh as root: re-runs itself as deploy" || bad "release.sh root re-run: $out"
+# No loop: a sudo that really runs the command, as the user it names (the id stub follows
+# STUB_ME/STUB_MYUID). The re-run must reach the command once, as deploy, with its arguments.
+mkdir -p "$tmp/lbin"
+cp "$tmp/rbin/docker" "$tmp/rbin/id" "$tmp/lbin/"
+cat > "$tmp/lbin/sudo" <<'EOF'
+#!/usr/bin/env bash
+echo sudo >> "$STUB_SUDO_LOG"
+[[ "$1 $3 $4" == "-u -H --" ]] || exit 99
+export STUB_ME="$2" STUB_MYUID=1001
+shift 4
+exec "$@"
+EOF
+cat > "$tmp/lbin/target" <<EOF
+#!/usr/bin/env bash
+source '$here/lib.sh'
+run_as_deploy_user "\$0" "\$@"
+printf 'ran as %s:' "\$(id -un)"; printf ' [%s]' "\$@"; echo
+EOF
+chmod +x "$tmp/lbin/sudo" "$tmp/lbin/target"
+: > "$tmp/sudo.log"
+out="$(env "${scrub[@]}" PATH="$tmp/lbin:$PATH" STUB_SUDO_LOG="$tmp/sudo.log" STUB_ME=root STUB_MYUID=0 \
+  timeout 10 "$tmp/lbin/target" 'a b' '' 2>&1)"
+grep -qxF 'ran as deploy: [a b] []' <<<"$out" && [[ "$(wc -l < "$tmp/sudo.log")" -eq 1 ]] \
+  && ok "root re-run: runs once, as deploy, no loop" || bad "loop check: $out (sudo calls: $(wc -l < "$tmp/sudo.log"))"
 
 if [[ $fails -gt 0 ]]; then
   echo "FAIL: $fails lib check(s) failed" >&2
