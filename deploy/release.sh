@@ -189,7 +189,11 @@ fi
 
 log "release $tag FAILED"
 RECS_COMPOSE_LIMIT="$QUICK_LIMIT" compose logs --no-color --tail 50 api model caddy >&2 || true
-if [[ $rollback -eq 1 && -n "$previous" && "$previous" != "$tag" ]] && images_present "$previous" \
+# Only images known to be missing rule a rollback out: if Docker did not answer in time, try it
+# (compose never pulls them, so it fails cleanly if they are gone).
+have_previous=0
+[[ -z "$previous" ]] || images_present "$previous" || have_previous=$?
+if [[ $rollback -eq 1 && -n "$previous" && "$previous" != "$tag" && $have_previous -ne 1 ]] \
    && { [[ -n "$prev_commit" ]] || ! checkout_managed; }; then
   log "rolling back to $previous"
   if deploy "$previous" "$prev_commit" --force; then

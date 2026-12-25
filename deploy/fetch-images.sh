@@ -143,7 +143,7 @@ for name in "${IMAGES[@]}"; do
     printf '%s\n' "$out" | tail -n 5 >&2
     log "REFUSED $digest_ref: no valid signature from the release workflow for commit $full"
     # Before the cleanup: release.sh's time limit may stop this script during it (obtain_images).
-    [[ -z "${INTERMISSION_REFUSED_FILE:-}" ]] || echo refused > "$INTERMISSION_REFUSED_FILE"
+    [[ -z "${INTERMISSION_REFUSED_FILE:-}" ]] || echo refused > "$INTERMISSION_REFUSED_FILE" || true
     cleanup_pulled
     exit 3
   fi

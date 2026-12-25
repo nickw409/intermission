@@ -91,7 +91,7 @@ run_as_deploy_user() {
     fi
     reexec_as "$user" "running as root" "running as root; re-running as $user (sudo -u $user), so its files stay $user's" "$@"
   fi
-  out="$(docker version --format '{{.Server.Version}}' 2>&1)" && return 0
+  out="$(limit "$QUICK_LIMIT" docker version --format '{{.Server.Version}}' 2>&1)" && return 0
   docker_denied "$out" || return 0
   if [[ "$(id -un)" == "$user" ]]; then
     die "$user cannot reach the Docker daemon (permission denied): add $user to the docker group, then log in again"
@@ -341,10 +341,15 @@ checkout_commit() {
   log "checkout: ${head:0:7} -> ${sha:0:7} (the compose and config files of the deployed commit)"
 }
 
+# images_present TAG: whether the whole image set is loaded. Exit 1: an image is missing. 2: Docker did
+# not answer in time, so nobody knows.
 images_present() {
-  local tag="$1" name
+  local tag="$1" name rc
   for name in "${IMAGES[@]}"; do
-    limit "$QUICK_LIMIT" docker image inspect "intermission-$name:$tag" >/dev/null 2>&1 || return 1
+    rc=0
+    limit "$QUICK_LIMIT" docker image inspect "intermission-$name:$tag" >/dev/null 2>&1 || rc=$?
+    ! timed_out "$rc" || return 2
+    ((rc == 0)) || return 1
   done
 }
 

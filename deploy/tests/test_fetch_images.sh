@@ -221,6 +221,9 @@ rm -f "$tmp/refused"
 run_fetch INTERMISSION_REFUSED_FILE="$tmp/refused"
 [[ $rc -eq 0 && ! -s "$tmp/refused" ]] && ok "no mark on a good fetch" || bad "rc=$rc, marked"
 
+run_fetch STUB_VERIFY_FAIL=api INTERMISSION_REFUSED_FILE="$tmp/no-such-dir/refused"
+[[ $rc -eq 3 ]] && ok "mark cannot be written: still exit 3" || bad "exit $rc: $out"
+
 echo "== full disk: an error (exit 1), not 'not published'"
 run_fetch STUB_DISK_FULL=1
 [[ $rc -eq 1 ]] && grep -q 'disk is full' <<<"$out" && ok "exit 1, says why" || bad "exit $rc: $out"

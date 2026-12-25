@@ -103,7 +103,11 @@ cat > "$tmp/bin/docker" <<'EOF'
 tag() { sed -n 's/^TAG=//p' "$RECS_ENV_FILE" | tail -n 1; }
 echo "$*" >> "$STUB_LOG.docker"
 case "$1 ${2:-}" in
-  "image inspect") exit 0 ;;
+  "image inspect")
+    [[ "${STUB_HANG:-}" != "image ${3##*:}" ]] || sleep 8
+    [[ "${STUB_MISSING:-}" != "${3##*:}" ]] || exit 1
+    exit 0 ;;
+  "version "*) [[ "${STUB_HANG:-}" != version ]] || sleep 8; exit 0 ;;
   "inspect --format") echo "intermission-x:$(tag)"; exit 0 ;;
   "inspect --type") echo "running intermission intermission_monitoring=172.32.0.2 intermission_alerts=172.33.0.2"; exit 0 ;;
 esac
@@ -454,6 +458,16 @@ host
 s=$SECONDS
 rel "$B" -- STUB_HANG=logs STUB_SMOKE_FAIL="$b" RECS_QUICK_TIMEOUT=2
 [[ $rc -eq 1 && "$(tag_)" == "$a" && $((SECONDS - s)) -lt 8 ]] && ok "docker logs hangs: does not hold up the rollback" || bad "logs: rc=$rc TAG=$(tag_) $((SECONDS - s)) s: $out"
+host
+rel "$B" -- STUB_HANG="image $a" STUB_SMOKE_FAIL="$b" RECS_QUICK_TIMEOUT=2
+[[ $rc -eq 1 && "$(head_)" == "$A" && "$(tag_)" == "$a" ]] && ok "docker image inspect hangs: rolled back anyway" || bad "image: rc=$rc TAG=$(tag_): $out"
+host
+rel "$B" -- STUB_MISSING="$a" STUB_SMOKE_FAIL="$b"
+[[ $rc -eq 1 && "$(tag_)" == "$b" ]] && grep -q 'no automatic rollback' <<<"$out" && ok "previous images missing: no rollback" || bad "missing: rc=$rc TAG=$(tag_): $out"
+host
+s=$SECONDS
+rel "$B" -- STUB_HANG=version RECS_QUICK_TIMEOUT=2
+[[ $((SECONDS - s)) -lt 8 ]] && ok "the first docker call is limited too" || bad "version: $((SECONDS - s)) s: $out"
 host
 rel "$B" -- STUB_MON=1 STUB_HANG=monitoring RECS_UP_TIMEOUT=2
 [[ $rc -eq 1 && "$(tag_)" == "$b" ]] && grep -q 'monitoring up -d failed' <<<"$out" && ok "monitoring up hangs: stopped, the release stays" || bad "monitoring: rc=$rc TAG=$(tag_): $out"
