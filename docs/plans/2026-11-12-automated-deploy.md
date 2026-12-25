@@ -76,9 +76,8 @@ A systemd timer (for example every 10 minutes) runs `deploy/auto-release.sh` as 
   deploy, alert delivery.
 - No self-hosted Actions runner on the production host: the repo is public, so a fork's pull
   request could run code there.
-- **Owner decision, open:** enforce the host's outbound allowlist, or only document it. Proposed:
-  document it, because GitHub, GHCR and Sigstore change their addresses, which makes firewall
-  rules by address fragile.
+- **Owner decision (2026-12-25):** the host's outbound allowlist is documented, not enforced.
+  GitHub, GHCR and Sigstore change their addresses, which makes firewall rules by address fragile.
 - `deploy/runbooks/deploy.md` documents the deploy user, the absence of credentials and the
   allowlist (goes with 2b).
 - The owner enables the timer.
