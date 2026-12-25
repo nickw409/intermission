@@ -5,10 +5,10 @@
 #   deploy/auto-release.sh
 #
 # It decides only whether to start `deploy/release.sh` (no SHA: verified registry images only). It
-# does nothing while AUTO_PAUSE_FILE (deploy/auto-release.paused) exists. The file is written before
-# every release and removed only when that is known to be safe, so a run that dies half-way (a
-# reboot, a kill) leaves the timer paused too, although TAG then already names the new version.
-# release.sh also writes it, see there.
+# does nothing while AUTO_PAUSE_FILE (deploy/auto-release.paused) exists, which only the owner
+# deletes. This script and release.sh add to it. A release that died half-way, by hand or not (a
+# reboot, a lost SSH session), leaves UNFINISHED_FILE behind (lib.sh): it pauses the timer too,
+# although TAG may already name the new version.
 #
 # Job status `release`: 0 when nothing is left to deploy (deployed, or nothing newer); 1 when a
 # person is needed (ReleaseFailed). A temporary failure (exit 75) records nothing and the next tick
@@ -25,13 +25,13 @@ require_env_file
 # waited for must have written its pause file by the time it looks.
 acquire_lock auto-release "${RELEASE_LOCK_WAIT:-120}"
 
+# Start AutoReleaseStale's clock on the first run ever, even if that one fails or is paused.
+[[ -e "$(data_dir)/ops/textfile/intermission_job_release.prom" ]] || job_status release 0
+
 if [[ -e "$AUTO_PAUSE_FILE" ]]; then
-  log "paused: $(head -c 300 "$AUTO_PAUSE_FILE" | tr -cd '[:print:]'); delete $AUTO_PAUSE_FILE to go on"
+  log "paused: $(tail -n 1 "$AUTO_PAUSE_FILE" | head -c 300 | tr -cd '[:print:]'); delete $AUTO_PAUSE_FILE to go on"
   exit 0
 fi
-
-# Start AutoReleaseStale's clock on the first run ever, even if that one fails.
-[[ -e "$(data_dir)/ops/textfile/intermission_job_release.prom" ]] || job_status release 0
 
 # needs_person REASON: pause, record the failure for ReleaseFailed and stop.
 needs_person() {
@@ -39,6 +39,10 @@ needs_person() {
   job_status release 1
   die "$1; automatic deploys are paused ($AUTO_PAUSE_FILE)"
 }
+
+if [[ -e "$UNFINISHED_FILE" ]]; then
+  needs_person "a release did not finish ($(head -c 200 "$UNFINISHED_FILE" | tr -cd '[:print:]')): check the site with deploy/release.sh <running sha>"
+fi
 
 running="$(running_tag)" || needs_person "cannot tell which version is running (deploy/.env)"
 [[ -n "$running" ]] || needs_person "nothing is deployed yet: the first release is made by hand"
@@ -69,13 +73,10 @@ if [[ "$(commit_id "$running")" == "$latest" ]]; then
 fi
 
 log "deploying ${latest:0:7} over $running"
-pause_auto_release "release ${latest:0:7} started and did not finish" || needs_person "cannot write the pause file"
 rc=0
-"$DEPLOY_DIR/release.sh" || rc=$?
+INTERMISSION_AUTO_RELEASE=1 "$DEPLOY_DIR/release.sh" || rc=$?
 case "$rc" in
-  0) rm -f "$AUTO_PAUSE_FILE"
-     job_status release 0 ;;
-  75) rm -f "$AUTO_PAUSE_FILE"
-      exit 75 ;;
+  0) job_status release 0 ;;
+  75) exit 75 ;;
   *) needs_person "release ${latest:0:7} failed (exit $rc)" ;;
 esac

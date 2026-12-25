@@ -81,6 +81,7 @@ case "$1" in
   run)
     ref="${*: -1}"
     if [[ -n "${STUB_COSIGN_ERR:-}" ]]; then printf '%b\n' "$STUB_COSIGN_ERR" >&2; exit "${STUB_COSIGN_RC:-1}"; fi
+    [[ "${STUB_COSIGN_RC:-}" != 137 ]] || exit 137
     [[ -z "${STUB_COSIGN_HANG:-}" ]] || sleep 8
     is STUB_VERIFY_FAIL "$ref" && { echo "Error: no signatures found" >&2; exit 1; }
     exit 0 ;;
@@ -232,7 +233,12 @@ tuf='Error: setting trusted material: error getting live trusted root: tuf refre
 dns='error during command execution: setting up clients and keys: tuf: failed to download 13.root.json: Get "https://tuf-repo-cdn.sigstore.dev/13.root.json": dial tcp: lookup tuf-repo-cdn.sigstore.dev on 9.9.9.9:53: dial udp 9.9.9.9:53: connect: network is unreachable'
 ghcr='error during command execution: Get "https://ghcr.io/v2/": dial tcp 127.0.0.1:443: connect: connection refused'
 cpull="docker: Error response from daemon: Get \"https://ghcr.io/v2/\": dial tcp 127.0.0.1:443: connect: connection refused\n\nRun 'docker run --help' for more information"
-for c in "1|$tuf" "1|$dns" "1|$ghcr" "125|$cpull"; do
+pre='error during command execution: Get "https://tuf-repo-cdn.sigstore.dev/15.root.json"'
+for c in "1|$tuf" "1|$dns" "1|$ghcr" "125|$cpull" "125|${cpull/Run /See }" "1|$pre: net/http: TLS handshake timeout" \
+         "1|$pre: read tcp 10.0.0.2:4000->1.2.3.4:443: i/o timeout" "1|$pre: context deadline exceeded" \
+         "1|$pre: read tcp 10.0.0.2:4000->1.2.3.4:443: read: connection reset by peer" \
+         "1|$pre: dial tcp: lookup tuf-repo-cdn.sigstore.dev: no such host" \
+         "1|$pre: net/http: request canceled (Client.Timeout exceeded while awaiting headers)"; do
   run_fetch STUB_COSIGN_RC="${c%%|*}" STUB_COSIGN_ERR="${c#*|}" INTERMISSION_REFUSED_FILE="$tmp/refused"
   [[ $rc -eq 4 && "$(tags_made)" -eq 0 && ! -s "$tmp/refused" ]] && ! grep -q REFUSED <<<"$out" && ok "exit 4, no tags: ${c:0:60}" || bad "rc=$rc: $out"
 done
@@ -249,6 +255,10 @@ for c in "10|error during command execution: no signatures found" \
          "1|error during command execution: no matching signatures: dial tcp 1.2.3.4:443: connect: connection refused" \
          "1|WARNING: dial tcp 1.2.3.4:443: connect: connection refused\nerror during command execution: bundle does not contain cert" \
          "1|error during command execution: something new" \
+         "1|error during command execution: GET https://ghcr.io/v2/x: DENIED: dial tcp" \
+         "1|error during command execution: expected identity x, got https://github.com/x/dial tcp: connection refused.yml" \
+         "1|$pre: 503 Service Unavailable" \
+         "137|" \
          "125|docker: Error response from daemon: failed to create task for container"; do
   run_fetch STUB_COSIGN_RC="${c%%|*}" STUB_COSIGN_ERR="${c#*|}"
   [[ $rc -eq 3 && "$(tags_made)" -eq 0 ]] && grep -q REFUSED <<<"$out" && ok "exit 3: ${c:0:75}" || bad "rc=$rc for $c: $out"
@@ -362,7 +372,8 @@ grep -q 'intermission_job_last_status{task="image_verify"} 1' "$status_file" 2>/
   && ok "image_verify status recorded (alert ImageVerifyRefused)" || bad "image_verify status not 1"
 
 run_obtain STUB_fetch_images_RC=4
-[[ $rc -eq 75 && "$(calls)" == "fetch-images " && ! -e "$status_file" ]] && ok "could not verify: temporary, no build, no alert" || bad "rc=$rc calls=$(calls)"
+grep -q 'last_status{task="image_check"} 1' "$tmp/data/ops/textfile/intermission_job_image_check.prom" 2>/dev/null && ok "could not verify: image_check 1 (ImageVerifyUnavailable)" || bad "no image_check 1"
+[[ $rc -eq 75 && "$(calls)" == "fetch-images " && ! -e "$status_file" ]] && ok "could not verify: temporary, no build, no refusal" || bad "rc=$rc calls=$(calls)"
 
 # --verified-only: images already here (say a local build) are fetched and verified all the same.
 for want in 0:0 3:1 4:75 2:75; do
@@ -370,6 +381,9 @@ for want in 0:0 3:1 4:75 2:75; do
   out="$(env PATH="$tmp/bin2:$PATH" STUB_LOG="$tmp/log" STUB_PRESENT="$tmp/present" RECS_DATA_DIR="$tmp/data" \
     RECS_ENV_FILE="$tmp/no-env" RECS_FW_STATE="$tmp/no-fw-state" STUB_fetch_images_RC="${want%:*}" \
     bash -c "source '$repo/deploy/lib.sh'; obtain_images HEAD --verified-only" 2>&1)"; rc=$?
+  if [[ $want == 0:* || $want == 3:* ]]; then
+    grep -q 'last_status{task="image_check"} 0' "$tmp/data/ops/textfile/intermission_job_image_check.prom" && ok "fetch exit ${want%:*}: image_check 0" || bad "image_check not cleared"
+  fi
   [[ $rc -eq ${want#*:} && "$(calls)" == "fetch-images " ]] && ok "present, --verified-only, fetch exit ${want%:*}: exit $rc" || bad "want $want: rc=$rc calls=$(calls): $out"
 done
 

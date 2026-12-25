@@ -162,12 +162,24 @@ if ((going_back)); then
   log "automatic deploys are paused ($AUTO_PAUSE_FILE), or the next one would undo this"
 fi
 
+# Started by the timer: the owner may have paused it since (the image fetch can take a while).
+if [[ -n "${INTERMISSION_AUTO_RELEASE:-}" && -e "$AUTO_PAUSE_FILE" ]]; then
+  die_temporary "automatic deploys were paused meanwhile; nothing deployed"
+fi
+
+# From here on, a run that dies leaves this file behind. Synced: it must survive a power cut that TAG
+# survives.
+{ printf '%s release %s over %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$tag" "${previous:-nothing}" > "$UNFINISHED_FILE" \
+    && sync "$UNFINISHED_FILE"; } \
+  || die "release $tag stopped before any change: cannot write $UNFINISHED_FILE"
+
 if deploy "$tag" "$new_commit"; then
   {
     if [[ -f "$HISTORY" ]]; then grep -v "^$tag " "$HISTORY" || true; fi  # grep: 1 = no other lines
     printf '%s %s\n' "$tag" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   } | tail -n 5 > "$HISTORY.tmp"
   mv -f "$HISTORY.tmp" "$HISTORY"
+  rm -f "$UNFINISHED_FILE"
   log "release $tag OK (previous: ${previous:-none})"
   # Monitoring reads its config and rules only when it starts: bring it in line with this commit.
   # A failure leaves the release in place (the site is fine) but exits non-zero.
@@ -199,7 +211,8 @@ if deploy "$tag" "$new_commit"; then
 fi
 
 log "release $tag FAILED"
-pause_auto_release "release $tag failed after the switch (see the log of that run)" || true
+paused=1
+pause_auto_release "release $tag failed after the switch (see the log of that run)" || paused=0
 RECS_COMPOSE_LIMIT="$QUICK_LIMIT" compose logs --no-color --tail 50 api model caddy >&2 || true
 # Only images known to be missing rule a rollback out: if Docker did not answer in time, try it
 # (compose never pulls them, so it fails cleanly if they are gone).
@@ -210,6 +223,8 @@ if [[ $rollback -eq 1 && -n "$previous" && "$previous" != "$tag" && $have_previo
   log "rolling back to $previous"
   if deploy "$previous" "$prev_commit" --force; then
     log "rolled back to $previous; $tag is NOT deployed"
+    # Not paused: the unfinished mark is what stops the timer from trying again.
+    ((paused == 0)) || rm -f "$UNFINISHED_FILE"
   else
     log "ROLLBACK TO $previous ALSO FAILED: the site is degraded. See deploy/runbooks/rollback.md"
   fi

@@ -3,4 +3,5 @@
 .env
 history
 auto-release.paused
+release.unfinished
 ops.lock

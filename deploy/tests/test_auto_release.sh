@@ -4,8 +4,9 @@
 #   - deploys only when the latest green commit is newer than the running one; no SHA is passed
 #   - the running or an older commit is the latest green one: nothing to do, job status 0
 #   - paused: release.sh never runs, GitHub is not asked, the job status stays
-#   - the pause file exists while release.sh runs (a run that dies leaves the timer paused); it is
-#     removed after success and after exit 75, and kept, with the reason, after any other failure
+#   - no script deletes the pause file; a failure adds its reason
+#   - a release that did not finish (release.unfinished): paused, status 1, nothing deployed, also
+#     when TAG already names the latest commit; and again until a good release has cleared the mark
 #   - temporary failures (GitHub down, lock busy, release.sh exit 75) exit 75 and pause nothing; the
 #     first run ever still starts the clock of AutoReleaseStale
 #   - nothing deployed yet, an unknown running TAG, no green commit: paused, job status 1, exit 1
@@ -39,8 +40,8 @@ prom="$tmp/data/ops/textfile/intermission_job_release.prom"
 # release.sh: logs its arguments, whether the pause file exists, and exits with STUB_RC.
 cat > "$tmp/repo/deploy/release.sh" <<'EOF'
 #!/usr/bin/env bash
-echo "release args=[$*] paused=$([[ -e "$STUB_PAUSED" ]] && echo yes || echo no) lock=${INTERMISSION_LOCK_HELD:-none}" >> "$STUB_LOG"
-[[ -z "${STUB_KILL:-}" ]] || kill -KILL "$PPID"
+echo "release args=[$*] paused=$([[ -e "$STUB_PAUSED" ]] && echo yes || echo no) lock=${INTERMISSION_LOCK_HELD:-none} auto=${INTERMISSION_AUTO_RELEASE:-}" >> "$STUB_LOG"
+[[ -z "${STUB_OWNER_PAUSES:-}" ]] || echo "owner" > "$STUB_PAUSED"
 exit "${STUB_RC:-0}"
 EOF
 cat > "$tmp/bin/curl" <<'EOF'
@@ -56,7 +57,14 @@ printf '#!/usr/bin/env bash\nexit 0\n' > "$tmp/bin/docker"
 chmod +x "$tmp/bin/"* "$tmp/repo/deploy/release.sh"
 
 # fresh: as on a host where the timer has never run. tick TAG [VAR=value...]: one run.
-fresh() { rm -rf "$paused" "$tmp/data/ops"; }
+fresh() { rm -rf "$paused" "$unfinished" "$tmp/data/ops" "$tmp/history"; }
+unfinished="$tmp/release.unfinished"
+# failed_before: as after a failed run long ago (status 1, last success at 5).
+failed_before() {
+  fresh; mkdir -p "${prom%/*}"
+  printf 'intermission_job_last_status{task="release"} 1\nintermission_job_last_success_timestamp_seconds{task="release"} 5\n' > "$prom"
+}
+success_is_new() { [[ "$(sed -n 's/^intermission_job_last_success_timestamp_seconds{.*} //p' "$prom")" -gt 5 ]]; }
 tick() {
   local t="$1"; shift
   printf 'TAG=%s\nSMOKE_PASSWORD=r\n' "$t" > "$tmp/env"; chmod 600 "$tmp/env"
@@ -72,13 +80,13 @@ status() { sed -n 's/^intermission_job_last_status{task="release"} //p' "$prom" 
 echo "== a newer green commit: deployed"
 fresh; tick "${c2:0:7}"
 [[ $rc -eq 0 && "$(status)" == 0 && ! -e "$paused" ]] && ok "exit 0, status 0, not paused" || bad "rc=$rc status=$(status): $out"
-grep -qx 'release args=\[\] paused=yes lock=auto-release' "$tmp/log" && ok "release.sh: no SHA, pause file in place, under the lock" || bad "log: $(cat "$tmp/log")"
+grep -qx 'release args=\[\] paused=no lock=auto-release auto=1' "$tmp/log" && ok "release.sh: no SHA, under the lock, told it is automatic" || bad "log: $(cat "$tmp/log")"
 
 echo "== nothing newer: nothing to do"
-fresh; tick "${c3:0:7}"
-[[ $rc -eq 0 && "$(released)" -eq 0 && "$(status)" == 0 && ! -e "$paused" ]] && ok "latest is running" || bad "rc=$rc: $out"
-fresh; tick "${c3:0:7}" STUB_GREEN="$c1 $c2"
-[[ $rc -eq 0 && "$(released)" -eq 0 && "$(status)" == 0 && ! -e "$paused" ]] && ok "running is newer than the latest green: left alone, not paused" || bad "rc=$rc: $out"
+failed_before; tick "${c3:0:7}"
+[[ $rc -eq 0 && "$(released)" -eq 0 && "$(status)" == 0 && ! -e "$paused" ]] && success_is_new && ok "latest is running: an old failure is cleared" || bad "rc=$rc: $out"
+failed_before; tick "${c3:0:7}" STUB_GREEN="$c1 $c2"
+[[ $rc -eq 0 && "$(released)" -eq 0 && "$(status)" == 0 && ! -e "$paused" ]] && success_is_new && ok "running is newer than the latest green: left alone, not paused" || bad "rc=$rc: $out"
 
 echo "== paused: nothing runs"
 fresh; tick "${c3:0:7}"
@@ -87,6 +95,12 @@ tick "${c2:0:7}"
 [[ $rc -eq 0 && ! -s "$tmp/log" && -e "$paused" ]] && ok "no release, GitHub not asked, still paused" || bad "rc=$rc log: $(cat "$tmp/log")"
 cmp -s "$prom" "$tmp/prom.before" && ok "job status untouched (AutoReleaseStale keeps counting)" || bad "status changed"
 grep -q "by hand" <<<"$out" && ok "logs the reason" || bad "out: $out"
+fresh; echo "by hand" > "$paused"; tick "${c2:0:7}"
+[[ "$(status)" == 0 ]] && success_is_new && ok "paused before the first run ever: AutoReleaseStale's clock starts" || bad "status=$(status)"
+for rc_ in 0 75; do
+  fresh; tick "${c2:0:7}" STUB_OWNER_PAUSES=1 STUB_RC=$rc_
+  [[ $rc -eq $rc_ && "$(cat "$paused" 2>/dev/null)" == owner ]] && ok "paused by hand during a run that ends with $rc_: kept" || bad "rc=$rc paused: $(cat "$paused" 2>/dev/null)"
+done
 
 echo "== temporary failures: exit 75, not paused, tried again"
 fresh; tick "${c2:0:7}" STUB_RC=75
@@ -96,29 +110,39 @@ sed -i 's/\(last_success_timestamp_seconds{.*} \).*/\1 5/' "$prom"
 tick "${c2:0:7}" STUB_RC=75
 grep -q 'last_success_timestamp_seconds{task="release"} *5$' "$prom" && ok "later ones do not reset it" || bad "prom: $(cat "$prom")"
 fresh; tick "${c2:0:7}" STUB_API_DOWN=1
-[[ $rc -eq 75 && "$(released)" -eq 0 && ! -e "$paused" ]] && ok "GitHub down" || bad "rc=$rc: $out"
+[[ $rc -eq 75 && "$(released)" -eq 0 && ! -e "$paused" ]] && success_is_new && ok "GitHub down, on the first run ever: the clock starts" || bad "rc=$rc: $out"
 
 echo "== a failure that needs a person: paused with the reason, status 1"
 fresh; tick "${c2:0:7}" STUB_RC=1
 [[ $rc -eq 1 && "$(status)" == 1 ]] && grep -q "release ${c3:0:7} failed (exit 1)" "$paused" && ok "release.sh exit 1" || bad "rc=$rc status=$(status) paused: $(cat "$paused" 2>/dev/null)"
 tick "${c2:0:7}"
 [[ $rc -eq 0 && "$(released)" -eq 0 && "$(status)" == 1 ]] && ok "the next tick does not try again" || bad "rc=$rc status=$(status)"
+fresh; tick "${c2:0:7}" STUB_OWNER_PAUSES=1 STUB_RC=1
+grep -qx owner "$paused" && grep -q "failed (exit 1)" "$paused" && ok "paused by hand as well: both reasons kept" || bad "paused: $(cat "$paused")"
 rm "$paused"; tick "${c2:0:7}"
 [[ $rc -eq 0 && "$(released)" -eq 1 && "$(status)" == 0 ]] && ok "pause file deleted: deploys, status 0" || bad "rc=$rc status=$(status): $out"
-for t in 0000000 1234abc; do
-  fresh; tick "$t"
-  [[ $rc -eq 1 && "$(released)" -eq 0 && "$(status)" == 1 && -s "$paused" ]] && ok "running TAG $t: paused" || bad "TAG $t: rc=$rc: $out"
+for c in "0000000|nothing is deployed yet" "1234abc|is not a commit" "history|cannot tell which version"; do
+  t="${c%%|*}"; fresh
+  [[ $t != history ]] || { t=0000000; echo "abc1234 2026-12-01T00:00:00Z" > "$tmp/history"; }
+  tick "$t"
+  [[ $rc -eq 1 && "$(released)" -eq 0 && "$(status)" == 1 ]] && grep -q "${c#*|}" "$paused" && ok "running TAG $t: paused" || bad "TAG $t: rc=$rc: $out"
 done
 fresh; tick "${c2:0:7}" STUB_GREEN=none
-[[ $rc -eq 1 && "$(released)" -eq 0 && "$(status)" == 1 && -s "$paused" ]] && ok "no green commit: paused" || bad "rc=$rc: $out"
-fresh; mkdir "$paused.d"; tick "${c2:0:7}" RECS_HISTORY_FILE="$tmp/no-such-dir/history"
-[[ $rc -eq 1 && "$(released)" -eq 0 && "$(status)" == 1 ]] && ok "the pause file cannot be written: no release" || bad "rc=$rc: $out"
+[[ $rc -eq 1 && "$(released)" -eq 0 && "$(status)" == 1 ]] && grep -q "cannot choose a commit" "$paused" && ok "no green commit: paused" || bad "rc=$rc: $out"
 
-echo "== a run that dies during the release leaves the timer paused"
-fresh; tick "${c2:0:7}" STUB_KILL=1
-[[ $rc -ne 0 ]] && grep -q "${c3:0:7} started and did not finish" "$paused" && ok "paused" || bad "rc=$rc paused: $(cat "$paused" 2>/dev/null)"
-tick "${c3:0:7}"
-[[ $rc -eq 0 && ! -s "$tmp/log" && -e "$paused" ]] && ok "TAG already new: still not taken for a good release" || bad "rc=$rc: $out"
+echo "== a release that did not finish: paused, whatever TAG says"
+for t in "$c2" "$c3"; do
+  fresh; echo "2026-12-25T00:00:00Z release ${c3:0:7} over ${c2:0:7}" > "$unfinished"
+  tick "${t:0:7}"
+  [[ $rc -eq 1 && ! -s "$tmp/log" && "$(status)" == 1 ]] && grep -q "did not finish.*${c3:0:7} over" "$paused" && ok "TAG ${t:0:7}: paused, nothing deployed" || bad "rc=$rc: $out"
+done
+rm "$paused"; tick "${c3:0:7}"
+[[ $rc -eq 1 && -e "$paused" ]] && ok "pause file deleted but the site not re-checked: paused again" || bad "rc=$rc: $out"
+
+echo "== the systemd unit"
+u="$here/systemd/intermission-auto-release.service"
+grep -qx 'SuccessExitStatus=75' "$u" && grep -qx 'TimeoutStartSec=4h' "$u" && grep -qx 'User=@USER@' "$u" \
+  && grep -qx 'ExecStart=@REPO@/deploy/auto-release.sh' "$u" && ok "75 is no failure, 4 h, as the deploy user" || bad "unit: $(cat "$u")"
 
 echo "== a rollback by hand holds the lock: its pause file is seen"
 fresh
@@ -127,11 +151,11 @@ for _ in $(seq 50); do [[ -e "$tmp/held" ]] && break; sleep 0.1; done
 tick "${c2:0:7}"
 [[ $rc -eq 0 && "$(released)" -eq 0 ]] && grep -q "rolled back by hand" <<<"$out" && ok "waited, then saw the pause" || bad "rc=$rc: $out"
 wait
-( exec 9<>"$tmp/ops.lock"; flock 9; rm -f "$paused"; touch "$tmp/held2"; sleep 4 ) &
+( exec 9<>"$tmp/ops.lock"; flock 9; rm -f "$paused"; touch "$tmp/held2"; for _ in $(seq 150); do [[ -e "$tmp/go" ]] && break; sleep 0.1; done ) &
 for _ in $(seq 50); do [[ -e "$tmp/held2" ]] && break; sleep 0.1; done
 tick "${c2:0:7}" RELEASE_LOCK_WAIT=1
 [[ $rc -eq 75 && "$(released)" -eq 0 && ! -e "$paused" ]] && ok "lock busy: exit 75, not paused" || bad "rc=$rc: $out"
-wait
+touch "$tmp/go"; wait
 
 if [[ $fails -gt 0 ]]; then
   echo "$fails check(s) failed" >&2

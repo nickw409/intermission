@@ -95,17 +95,19 @@ else
 fi
 
 pulled=()
-# cosign_unreachable STATUS OUTPUT: whether a failed cosign run says nothing about the image because
-# it could not reach a service. Strict: only a run past its time limit, or cosign's general error
-# (exit 1; "no signatures" and "no matching signatures" have codes of their own) or docker's (125: the
-# cosign image could not be pulled) whose last line is a network error from Go's net package.
-# Anything else, and anything unknown, is a refusal.
+# cosign_unreachable STATUS TIMED_OUT OUTPUT: whether a failed cosign run says nothing about the image
+# because it could not reach a service. Strict: only a run past its time limit (TIMED_OUT 1), or
+# cosign's general error (exit 1; "no signatures" and "no matching signatures" have codes of their
+# own) or docker's (125: the cosign image could not be pulled) whose last line ends in a network error
+# of Go's net package. Anything else, and anything unknown, is a refusal. Someone in control of the
+# network can still pass a refusal off as an outage by blocking the check: nothing is deployed
+# either way, and ImageVerifyUnavailable fires if it lasts.
 cosign_unreachable() {
-  ! timed_out "$1" || return 0
+  ! grep -qiE 'no (matching )?signatures' <<<"$3" || return 1
+  [[ "$2" != 1 ]] || return 0
   [[ "$1" == 1 || "$1" == 125 ]] || return 1
-  ! grep -qiE 'no (matching )?signatures' <<<"$2" || return 1
-  grep -v '^[[:space:]]*$' <<<"$2" | grep -v "^See 'docker run --help'\|^Run 'docker run --help'" | tail -n 1 \
-    | grep -qE 'dial (tcp|udp)|: i/o timeout|TLS handshake timeout|context deadline exceeded|connection reset by peer|Client\.Timeout exceeded'
+  grep -v '^[[:space:]]*$' <<<"$3" | grep -v "^See 'docker run --help'\|^Run 'docker run --help'" | tail -n 1 \
+    | grep -qE '(: (connection refused|network is unreachable|no route to host|connection timed out|no such host|server misbehaving|i/o timeout|TLS handshake timeout|context deadline exceeded|connection reset by peer)|\(Client\.Timeout exceeded while awaiting headers\))\.?$'
 }
 
 cleanup_pulled() {
@@ -145,7 +147,7 @@ for name in "${IMAGES[@]}"; do
   pulled+=("$digest_ref")
 
   log "verifying $digest_ref"
-  verify_rc=0
+  verify_rc=0 verify_from=$SECONDS verify_late=0
   out="$(limit "${RECS_VERIFY_TIMEOUT:-300}" docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges:true \
       --network "$VERIFY_NETWORK" --dns 9.9.9.9 --dns 149.112.112.112 \
       --tmpfs /tmp:size=32m --env HOME=/tmp "$COSIGN_IMAGE" verify \
@@ -156,9 +158,13 @@ for name in "${IMAGES[@]}"; do
       --certificate-github-workflow-trigger push \
       --certificate-github-workflow-sha "$full" \
       "$digest_ref" 2>&1)" || verify_rc=$?
+  # 137 alone could also be cosign running out of memory: then the clock decides.
+  if [[ $verify_rc -eq 124 ]] || [[ $verify_rc -eq 137 && $((SECONDS - verify_from)) -ge ${RECS_VERIFY_TIMEOUT:-300} ]]; then
+    verify_late=1
+  fi
   if ((verify_rc)); then
     printf '%s\n' "$out" | tail -n 5 >&2
-    if cosign_unreachable "$verify_rc" "$out"; then
+    if cosign_unreachable "$verify_rc" "$verify_late" "$out"; then
       log "could not verify $digest_ref: Sigstore or the registry did not answer (nothing is known about the image)"
       cleanup_pulled
       exit 4

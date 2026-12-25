@@ -18,8 +18,12 @@ If Tailscale itself is the problem, stop the edge container instead (nothing lis
 127.0.0.1:8080 afterwards, so Funnel returns errors):
 
 ```bash
+# First pause the automatic deploys: the next one would start caddy again.
+echo "taken offline" | sudo -u deploy tee -a deploy/auto-release.paused
+systemctl is-active intermission-auto-release.service      # wait until it is not "activating"
 docker compose -f deploy/compose.yaml stop caddy
 ```
 
 To bring the site back: fix the problem, `deploy/release.sh <sha>` (smoke test passes), then
-`sudo tailscale funnel --bg 8080` (owner).
+`sudo tailscale funnel --bg 8080` (owner). If you paused the automatic deploys, delete
+`deploy/auto-release.paused` last (`deploy.md`, "Paused").

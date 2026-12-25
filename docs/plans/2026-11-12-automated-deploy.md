@@ -62,12 +62,15 @@ Runbook: `deploy/runbooks/deploy.md`, "Automatic deploys". What the first versio
   must any release that fails after the switch, whoever started it: `release.sh` writes the pause
   file in both cases.
 - **A run that dies half-way** (a reboot) leaves `TAG` at the new version, which would then look up
-  to date. The pause file is written before the release starts and removed when it is safe.
+  to date. So does a release by hand that dies. `release.sh` marks every release as unfinished
+  just before the switch, and clears the mark once a version has passed its smoke test.
+- Only the owner deletes the pause file. Taking the site offline and restoring the database pause
+  the timer first (their runbooks).
 - The pause file is `deploy/auto-release.paused`, not in `data/ops/`, which is root's.
 - `ReleaseFailed` fires when a deploy needs a person, `AutoReleaseStale` after 6 hours without a
   success: temporary failures that go on, a pause by hand, a stopped timer.
 - With no SHA, images already on the host are verified again before every deploy. A Sigstore outage
-  is a temporary failure, not a refusal (#207).
+  is a temporary failure, not a refusal (#207); `ImageVerifyUnavailable` fires if it lasts an hour.
 
 ### Before the timer is enabled (#98)
 
@@ -78,6 +81,8 @@ Runbook: `deploy/runbooks/deploy.md`, "Automatic deploys". What the first versio
 - **Owner decision (2026-12-25):** the host's outbound allowlist is documented, not enforced.
   GitHub, GHCR and Sigstore change their addresses, which makes firewall rules by address fragile.
 - Documented in `deploy/runbooks/deploy.md`, "What the host trusts, and where it connects".
+- With the timer on, a commit on `main` runs as root on the host with no person in between: the owner
+  checks the GitHub settings the runbook lists.
 - The owner enables the timer.
 
 ## Step 3: automatic retrain when required

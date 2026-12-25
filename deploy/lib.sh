@@ -12,9 +12,14 @@ ENV_FILE="${RECS_ENV_FILE:-$DEPLOY_DIR/.env}"
 # Deploy history (last 5 SHAs, release.sh). Overridable so test drills never touch the real one.
 # shellcheck disable=SC2034  # read by release.sh, which sources this file
 HISTORY_FILE="${RECS_HISTORY_FILE:-$DEPLOY_DIR/history}"
-# While this file exists, auto-release.sh deploys nothing. It holds the reason; the owner deletes it.
-# Next to the history: the deploy user can write there (data/ops is root's).
+# While this file exists, auto-release.sh deploys nothing. It holds the reasons. Scripts only add to
+# it: the owner deletes it. Next to the history: the deploy user can write there (data/ops is root's).
 AUTO_PAUSE_FILE="$(dirname "$HISTORY_FILE")/auto-release.paused"
+# release.sh writes this just before the switch and removes it when a version has passed the smoke
+# test (the new one, or the one it rolled back to). Left behind, it means that a release died half-way
+# or left the site broken, although TAG may name the new version: auto-release.sh then pauses.
+# shellcheck disable=SC2034  # read by release.sh and auto-release.sh
+UNFINISHED_FILE="$(dirname "$HISTORY_FILE")/release.unfinished"
 COMPOSE_FILE="$DEPLOY_DIR/compose.yaml"
 IMAGES=(api model train web backup)
 # TAG in a fresh deploy/.env (copied from .env.example): no image set has been deployed yet.
@@ -439,8 +444,10 @@ moves_forward() {
   local new="$1" prev
   [[ -n "${2:-}" ]] || return 0
   prev="$(commit_id "$2")" || return 2
-  if git -C "$REPO_DIR" merge-base --is-ancestor "$prev" "$new"; then return 0; fi
-  return 1
+  local rc=0
+  git -C "$REPO_DIR" merge-base --is-ancestor "$prev" "$new" || rc=$?
+  ((rc <= 1)) || return 2  # git itself failed: 1 is its answer "no"
+  return "$rc"
 }
 
 # require_build_network TAG: die when the host firewall (deploy/firewall.sh) is loaded, or its
@@ -491,6 +498,7 @@ obtain_images() {
   ! timed_out "$rc" || die_temporary "images for $tag: fetching them took more than ${RECS_FETCH_TIMEOUT:-1800} s; nothing deployed"
   case "$rc" in
     0) job_status image_verify 0
+       job_status image_check 0
        log "images for $tag: pulled from the registry and verified" ;;
     2) if [[ $verified_only -eq 1 ]]; then
          die_temporary "images for $tag: not available from the registry, and this release only deploys verified registry images (name the SHA to allow a local build)"
@@ -499,8 +507,10 @@ obtain_images() {
        log "images for $tag: not available from the registry; building locally (deploy/build.sh)"
        "$DEPLOY_DIR/build.sh" "$1" ;;
     3) job_status image_verify 1
+       job_status image_check 0
        die "images for $tag: REFUSED, the published images failed signature verification. Nothing was deployed and nothing will be built. See deploy/runbooks/deploy.md, \"Images from the registry\"" ;;
-    4) die_temporary "images for $tag: their signatures could not be checked, Sigstore or the registry did not answer; nothing deployed" ;;
+    4) job_status image_check 1
+       die_temporary "images for $tag: their signatures could not be checked, Sigstore or the registry did not answer; nothing deployed" ;;
     *) die "images for $tag: fetch-images.sh failed (exit $rc)" ;;
   esac
   images_present "$tag" || die "images for $tag are still missing"
@@ -728,7 +738,7 @@ training_changed() {
 
 # pause_auto_release REASON: stop the automatic deploys until the owner deletes AUTO_PAUSE_FILE.
 pause_auto_release() {
-  printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" > "$AUTO_PAUSE_FILE" \
+  printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" >> "$AUTO_PAUSE_FILE" \
     || { log "ERROR: could not write $AUTO_PAUSE_FILE: automatic deploys are NOT paused"; return 1; }
 }
 
@@ -737,8 +747,8 @@ origin_host() { local o="${1#*://}"; printf '%s\n' "${o%%/*}"; }
 
 # job_status JOB CODE: record a job result for node-exporter's textfile collector
 # (alerts: JobFailed, NightlyJobStale, RestoreDrillStale; release.sh's artifact_check and
-# artifact_freshness: RetrainRequired, RetrainRecommended; auto-release.sh's release: ReleaseFailed,
-# AutoReleaseStale). Never fails the caller.
+# artifact_freshness: RetrainRequired, RetrainRecommended; obtain_images' image_verify and image_check:
+# ImageVerifyRefused, ImageVerifyUnavailable; auto-release.sh's release: ReleaseFailed, AutoReleaseStale). Never fails the caller.
 job_status() {
   local job="$1" code="$2" dir now
   dir="$(data_dir)/ops/textfile"

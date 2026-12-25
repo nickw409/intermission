@@ -16,10 +16,12 @@ about to use is good.
 
 ## 2. Restore production
 
-First stop the timers, so the nightly backup or export can't run against a half-restored
-database, and wait for any job that is already running:
+First pause the automatic deploys and stop the timers, so no release starts recs-api and no nightly
+backup or export runs against a half-restored database. Wait for any job that is already running:
 
 ```bash
+echo "database restore" | sudo -u deploy tee -a deploy/auto-release.paused
+systemctl is-active intermission-auto-release.service      # wait until it is not "activating"
 sudo systemctl stop intermission-nightly.timer intermission-restore-drill.timer
 systemctl is-active intermission-nightly.service intermission-restore-drill.service   # both "inactive"
 cat deploy/ops.lock 2>/dev/null; flock -n deploy/ops.lock true && echo "lock free"     # no script running
@@ -39,6 +41,8 @@ $c run --rm --no-deps backup restore --force \
 deploy/release.sh "$(sed -n 's/^TAG=//p' deploy/.env)"            # start api again + smoke test
 deploy/backup.sh                                                  # first backup of the restored db
 sudo systemctl start intermission-nightly.timer intermission-restore-drill.timer
+sudo -u deploy cat deploy/auto-release.paused                     # only your line? then:
+sudo -u deploy rm deploy/auto-release.paused
 ```
 
 - `restore` re-checks the backup's integrity, copies it into place atomically, removes the old
