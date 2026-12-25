@@ -51,6 +51,7 @@ cmake --preset debug && cmake --build --preset debug && ctest --preset debug
 build/debug/recs-train ingest --dataset ml-latest-small
 build/debug/recs-train eval --dataset ml-latest-small --model pop --config configs/pop.json
 npm --prefix web run build      # dev serves web/dist from the checkout; caddy won't start without it
+deploy/build.sh HEAD            # TAG in the env file must name a locally built image set: images are never pulled
 docker compose -f deploy/compose.yaml -f deploy/compose.dev.yaml up
 ```
 

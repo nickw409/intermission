@@ -59,6 +59,7 @@ def firewall_metrics_dir_in_script():
 
 
 ENV_EXAMPLE = os.path.join(DEPLOY, ".env.example")
+OVERLAYS = ("compose.dev.yaml", "compose.drill.yaml")
 REPO = os.path.dirname(DEPLOY)
 # The gitignored data tree (RECS_DATA_DIR and RECS_DEV_DATA_DIR default to it in .env.example):
 # deploy/init-data.sh creates its directories, so its binds are not checkout paths.
@@ -118,13 +119,23 @@ def fail(variant, msg):
     errors.append(f"[{variant}] {msg}")
 
 
+def run_compose(cmd, cwd=None):
+    """Runs a docker compose command and returns its stdout. On failure, prints the command and
+    compose's own error output, then exits: the reason is compose's, not a Python traceback."""
+    r = subprocess.run(cmd, capture_output=True, text=True, env=minimal_env(), cwd=cwd)
+    if r.returncode != 0:
+        print(f"FAIL: command exited {r.returncode}: {' '.join(cmd)}", file=sys.stderr)
+        print(r.stderr.rstrip() or "(no error output)", file=sys.stderr)
+        raise SystemExit(2)
+    return r.stdout
+
+
 def compose_profiles(overlays):
     cmd = ["docker", "compose", "--project-directory", DEPLOY, "--env-file", ENV_EXAMPLE,
            "-f", os.path.join(DEPLOY, "compose.yaml")]
     for o in overlays:
         cmd += ["-f", os.path.join(DEPLOY, o)]
-    out = subprocess.run(cmd + ["config", "--profiles"], check=True, capture_output=True, text=True,
-                         env=minimal_env()).stdout
+    out = run_compose(cmd + ["config", "--profiles"])
     return {line.strip() for line in out.splitlines() if line.strip()}
 
 
@@ -136,8 +147,7 @@ def compose_config(overlays, profiles):
     for p in profiles:
         cmd += ["--profile", p]
     cmd += ["config", "--format", "json"]
-    out = subprocess.run(cmd, check=True, capture_output=True, text=True, env=minimal_env()).stdout
-    return json.loads(out)
+    return json.loads(run_compose(cmd))
 
 
 def published(cfg):
@@ -249,6 +259,21 @@ def in_checkout(src):
     return real != src and in_checkout(real)
 
 
+def checkout_bind_findings(cfg):
+    """Every bind of a checkout path (outside data/), as dicts: service, target, source,
+    creates (Docker would create a missing source) and writable."""
+    out = []
+    for name, svc in cfg["services"].items():
+        for v in svc.get("volumes") or []:
+            if v.get("type") != "bind" or not in_checkout(str(v.get("source", ""))):
+                continue
+            opts = v.get("bind")
+            out.append({"service": name, "target": v.get("target"), "source": str(v.get("source", "")),
+                        "creates": not isinstance(opts, dict) or opts.get("create_host_path", False) is not False,
+                        "writable": not v.get("read_only")})
+    return out
+
+
 def check_checkout_binds(variant, cfg):
     """Issue #195: a short-syntax bind (or a long one without `bind:`) of a missing host path makes
     Docker create it, as a root-owned directory; inside the checkout that breaks the next git
@@ -256,22 +281,28 @@ def check_checkout_binds(variant, cfg):
     create_host_path: false, which `docker compose config` renders as a `bind` mapping without
     create_host_path: true. A bind with no `bind` mapping at all is created like a short one.
     Returns the (service, target) of every checkout bind it checked."""
-    checked = []
-    for name, svc in cfg["services"].items():
-        for v in svc.get("volumes") or []:
-            if v.get("type") != "bind":
-                continue
-            src = str(v.get("source", ""))
-            if not in_checkout(src):
-                continue
-            checked.append((name, v.get("target")))
-            opts = v.get("bind")
-            if not isinstance(opts, dict) or opts.get("create_host_path", False) is not False:
-                fail(variant, f"{name}: bind {src} -> {v.get('target')} lets Docker create the path: "
-                              f"use the long syntax with bind: {{ create_host_path: false }}")
-            if not v.get("read_only"):
-                fail(variant, f"{name}: checkout path {src} must be mounted read-only")
-    return checked
+    found = checkout_bind_findings(cfg)
+    for f in found:
+        if f["creates"]:
+            fail(variant, f"{f['service']}: bind {f['source']} -> {f['target']} lets Docker create the "
+                          f"path: use the long syntax with bind: {{ create_host_path: false }}")
+        if f["writable"]:
+            fail(variant, f"{f['service']}: checkout path {f['source']} must be mounted read-only")
+    return [(f["service"], f["target"]) for f in found]
+
+
+# A bind every full render has. If it is not seen as a checkout bind, the checkout's path as
+# compose renders it differs from REPO, and every checkout bind would pass unchecked.
+KNOWN_CHECKOUT_BIND = ("prometheus", "/etc/prometheus/prometheus.yml")
+
+
+def check_known_checkout_bind(variant, cfg):
+    if variant != "all-profiles":
+        return
+    seen = {(f["service"], f["target"]) for f in checkout_bind_findings(cfg)}
+    if KNOWN_CHECKOUT_BIND not in seen:
+        fail(variant, f"{KNOWN_CHECKOUT_BIND} is not seen as a checkout bind (seen: {sorted(seen)}): "
+                      f"the checkout path compose renders differs from {REPO}")
 
 
 def check_pull_policy(variant, cfg, own=None):
@@ -323,7 +354,12 @@ def check_raw_images(fname, text, own=None):
             if RAW_IMAGE_KEY.search(code):
                 errors.append(f"[{fname}:{n}] write image: on a line of its own: {line.strip()}")
             continue
-        val = m.group(1).strip().strip("'\"")
+        raw = m.group(1).strip()
+        val = raw.strip("'\"")
+        if not val or raw[0] in ">|*&!":
+            errors.append(f"[{fname}:{n}] write image: as a plain value on its line (no block "
+                          f"scalar, alias, anchor, tag or empty value): {line.strip()}")
+            continue
         if val.startswith("intermission-"):
             mo = OWN_RAW.match(val)
             if not mo or mo.group(1) not in own:
@@ -355,41 +391,67 @@ def minimal_env(environ=None):
     return env
 
 
-def checkout_bind_canary():
-    """Renders a tiny compose file and checks that check_checkout_binds flags its short-syntax and
-    its long-without-bind: checkout binds and not its create_host_path: false one, so a Compose
-    version that renders binds differently fails this gate instead of passing it."""
-    import tempfile
-    probe = os.path.join(DEPLOY, "canary-missing-path")
-    text = f"""services:
+CANARY_PROBE = os.path.join(DEPLOY, "canary-missing-path")
+
+
+def canary_compose_text():
+    p = CANARY_PROBE
+    return f"""services:
   canary:
     image: canary@sha256:{"0" * 64}
     volumes:
-      - {probe}-short:/short:ro
+      - {p}-short:/short:ro
       - type: bind
-        source: {probe}-nobind
+        source: {p}-nobind
         target: /nobind
         read_only: true
       - type: bind
-        source: {probe}-long
+        source: {p}-long
         target: /long
         read_only: true
         bind: {{ create_host_path: false }}
 """
+
+
+def render_canary():
+    import tempfile
     with tempfile.TemporaryDirectory() as d:
         f = os.path.join(d, "compose.yaml")
         with open(f, "w") as fh:
-            fh.write(text)
-        out = subprocess.run(["docker", "compose", "-p", "canary", "-f", f, "config", "--format", "json"],
-                             check=True, capture_output=True, text=True, env=minimal_env(), cwd=d).stdout
-    saved = list(errors)
-    errors.clear()
-    checked = check_checkout_binds("canary", json.loads(out))
-    flagged = sorted({e.split(" -> ")[1].split(" ")[0] for e in errors if " -> " in e})
-    errors[:] = saved
-    if sorted(t for _, t in checked) != ["/long", "/nobind", "/short"] or flagged != ["/nobind", "/short"]:
-        errors.append(f"[canary] docker compose renders binds in a way this gate does not expect: "
-                      f"checked {checked}, flagged {flagged}, want /nobind and /short flagged, /long not")
+            fh.write(canary_compose_text())
+        return json.loads(run_compose(["docker", "compose", "-p", "canary", "-f", f, "config",
+                                       "--format", "json"], cwd=d))
+
+
+def evaluate_canary(cfg):
+    """Errors unless the bind check sees all three canary binds in the checkout and finds that
+    exactly /short and /nobind would let Docker create their source."""
+    found = checkout_bind_findings(cfg) if "services" in cfg else []
+    seen = sorted(f["target"] for f in found)
+    creates = sorted(f["target"] for f in found if f["creates"])
+    if seen != ["/long", "/nobind", "/short"] or creates != ["/nobind", "/short"]:
+        return [f"[canary] docker compose renders binds in a way this gate does not expect: "
+                f"seen {seen}, would create {creates}; want all three seen, /nobind and /short "
+                f"creating, /long not"]
+    return []
+
+
+def checkout_bind_canary():
+    """Renders a tiny compose file and checks that the bind check classifies its three binds as
+    expected, so a Compose version that renders binds differently fails this gate instead of
+    passing it."""
+    errors.extend(evaluate_canary(render_canary()))
+
+
+def check_raw_compose_files():
+    for fname in ("compose.yaml",) + OVERLAYS:
+        with open(os.path.join(DEPLOY, fname)) as f:
+            check_raw_images(fname, f.read())
+
+
+def check_all_profiles_rendered():
+    check_profile_coverage(VARIANTS, {tuple(o): compose_profiles(o) for o in
+                                      [()] + [(x,) for x in OVERLAYS]})
 
 
 def bind_sources(cfg):
@@ -623,31 +685,22 @@ def check_alert_rule_format():
 
 
 # Run on every rendered variant, each as check(variant, cfg).
-CHECKS = [check_image_pins, check_checkout_binds, check_pull_policy, check_no_build,
+CHECKS = [check_image_pins, check_checkout_binds, check_known_checkout_bind, check_pull_policy,
+          check_no_build,
           check_top_level_binds, check_monitoring_networks, check_egress, check_alerting]
-OVERLAYS = ("compose.dev.yaml", "compose.drill.yaml")
+# Run once, before the variants.
+PRE_CHECKS = [checkout_bind_canary, check_raw_compose_files, check_all_profiles_rendered]
 
 
 def main():
     configs = {}
-    checkout_bind_canary()
-    for fname in ("compose.yaml",) + OVERLAYS:
-        with open(os.path.join(DEPLOY, fname)) as f:
-            check_raw_images(fname, f.read())
-    check_profile_coverage(VARIANTS, {tuple(o): compose_profiles(o) for o in
-                                      [()] + [(x,) for x in OVERLAYS]})
+    for pre in PRE_CHECKS:
+        pre()
     for variant, (overlays, profiles) in VARIANTS.items():
         cfg = compose_config(overlays, profiles)
         services = cfg["services"]
-        checked = {}
         for check in CHECKS:
-            result = check(variant, cfg)
-            if check is check_checkout_binds:
-                checked = set(result)
-        # A path-resolution mismatch (the checkout seen under another name) would let every
-        # checkout bind look like an outside path and pass: one known bind must be seen.
-        if variant == "all-profiles" and ("prometheus", "/etc/prometheus/prometheus.yml") not in checked:
-            fail(variant, f"prometheus.yml is not seen as a checkout bind (checked {sorted(checked)})")
+            check(variant, cfg)
         for name, svc in services.items():
             check_service(variant, name, svc, cfg.get("networks") or {})
         for name, p in published(cfg):

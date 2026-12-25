@@ -116,6 +116,7 @@ make -C api check            # go vet, staticcheck, govulncheck, go test -race
 npm --prefix web run check   # stale-API-types check, typecheck, lint, test, build
 (cd tools/contracts && npm ci && npm run validate)   # every fixture vs its contract
 npm --prefix web run build   # the dev overlay mounts web/dist, so build it first
+deploy/build.sh <sha>        # TAG in deploy/.env must name a locally built image set (never pulled)
 docker compose -f deploy/compose.yaml -f deploy/compose.dev.yaml up
 ```
 
