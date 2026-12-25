@@ -465,7 +465,7 @@ Every production change is a versioned image deployed by one command, and every 
 **Build and deploy**
 
 1. CI (GitHub Actions) runs every test and quality gate on each push. On `main` it builds `recs-api`, `recs-model`, `recs-train` and the web bundle into images tagged with the short git SHA.
-2. Deploy: `deploy/release.sh <sha>` sets `TAG=<sha>` in `deploy/.env`, runs `docker compose pull` (or loads locally built images), then `docker compose up -d`. A smoke test then checks `/healthz`, logs in as a test account, and fetches recommendations.
+2. Deploy: `deploy/release.sh <sha>` makes sure the image set for `<sha>` is present (already loaded; else pulled from GHCR and signature-verified by `deploy/fetch-images.sh`; else, when nothing is published, built by `deploy/build.sh`), checks that the new recs-model loads the current artifact, checks out the commit, sets `TAG=<sha>` in `deploy/.env`, then runs `docker compose up -d`. Compose itself never pulls the project's images (`pull_policy: never`). A smoke test then checks `/healthz`, logs in as a test account, and fetches recommendations.
 3. Rollback: `deploy/release.sh <previous sha>`. The last 5 deployed SHAs are listed in `deploy/history`.
 4. Database migrations only ever move forward and must work with both the old and new `recs-api`. That means adding columns, never renaming or dropping them in the same release. A migration runs automatically at startup and takes a backup first.
 5. Dev runs the same compose file with `compose.dev.yaml` overrides: plain HTTP, source mounts, debug logging. Production runs the same images that CI tested.

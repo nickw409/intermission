@@ -17,7 +17,14 @@ Runs `docker compose config --format json` for each stack variant and checks:
     every image is either one of the project's own (intermission-<name>:${TAG}, <name> from
     lib.sh IMAGES) or pinned by digest (@sha256:<64 hex>); every bind of a path in the repository
     checkout (outside data/) uses the long syntax with create_host_path: false, so a missing file
-    is an error instead of a root-owned directory Docker creates in the checkout.
+    is an error instead of a root-owned directory Docker creates in the checkout; our images have
+    pull_policy: never; no service has build:; no named volume binds a host path and no config
+    or secret comes from a file.
+  * before rendering: a canary compose file shows that this Compose renders binds the way the
+    bind check expects; the compose files as written name our images intermission-<name>:${TAG}
+    and give no other image a variable; every profile of every overlay set is rendered.
+  * rendering uses a minimal environment (PATH, HOME, DOCKER_*), never the caller's TAG, RECS_*
+    or COMPOSE_* variables. deploy/tests/test_check_compose.py tests these checks themselves.
   * dev overlay: its own project name (intermission-dev), no published port and no writable
     data path shared with production.
 
@@ -82,6 +89,8 @@ VARIANTS = {
     "monitoring": ([], ["monitoring"]),
     "dev": (["compose.dev.yaml"], ["jobs", "monitoring", "dashboards", "check"]),
     "drill": (["compose.drill.yaml"], ["jobs"]),
+    # Every profile with the drill overlay too (check_profile_coverage).
+    "drill-all-profiles": (["compose.drill.yaml"], ["jobs", "monitoring", "dashboards", "check"]),
 }
 
 # Mounts that must stay read-only: (service, container target).
@@ -109,6 +118,16 @@ def fail(variant, msg):
     errors.append(f"[{variant}] {msg}")
 
 
+def compose_profiles(overlays):
+    cmd = ["docker", "compose", "--project-directory", DEPLOY, "--env-file", ENV_EXAMPLE,
+           "-f", os.path.join(DEPLOY, "compose.yaml")]
+    for o in overlays:
+        cmd += ["-f", os.path.join(DEPLOY, o)]
+    out = subprocess.run(cmd + ["config", "--profiles"], check=True, capture_output=True, text=True,
+                         env=minimal_env()).stdout
+    return {line.strip() for line in out.splitlines() if line.strip()}
+
+
 def compose_config(overlays, profiles):
     cmd = ["docker", "compose", "--project-directory", DEPLOY, "--env-file", ENV_EXAMPLE,
            "-f", os.path.join(DEPLOY, "compose.yaml")]
@@ -117,8 +136,7 @@ def compose_config(overlays, profiles):
     for p in profiles:
         cmd += ["--profile", p]
     cmd += ["config", "--format", "json"]
-    env = dict(os.environ, TAG=TAG_SENTINEL)
-    out = subprocess.run(cmd, check=True, capture_output=True, text=True, env=env).stdout
+    out = subprocess.run(cmd, check=True, capture_output=True, text=True, env=minimal_env()).stdout
     return json.loads(out)
 
 
@@ -195,9 +213,10 @@ def check_service(variant, name, svc, networks):
             fail(variant, f"{name}: model socket volume not mounted at /run/recs")
 
 
-def check_image_pins(variant, cfg, own):
+def check_image_pins(variant, cfg, own=None):
     """Issue #194: an image is one of ours (intermission-<name>:${TAG}, exactly) or is pinned by
     digest. Anything else, a third-party image with only a tag, could change under the same name."""
+    own = own_image_names() if own is None else own
     if not own:
         fail(variant, "no IMAGES=(...) line in deploy/lib.sh: cannot tell the project's images apart")
     ours = {f"{n}:{TAG_SENTINEL}" for n in own}
@@ -212,27 +231,165 @@ def check_image_pins(variant, cfg, own):
                           f"intermission-<name>:${{TAG}} images may go without one")
 
 
+def within(path, root):
+    return os.path.commonpath([path, root]) == root
+
+
+def in_checkout(src):
+    """True for a path in the repository checkout outside the gitignored data tree. Relative
+    paths (compose renders absolute ones) count as in the checkout. Both the path as given and
+    with symlinks resolved are compared, against the repo path as given and resolved."""
+    if not os.path.isabs(src):
+        return True
+    src = os.path.normpath(src)
+    for repo in {REPO, os.path.realpath(REPO)}:
+        if within(src, repo) and not within(src, os.path.join(repo, "data")):
+            return True
+    real = os.path.realpath(src)
+    return real != src and in_checkout(real)
+
+
 def check_checkout_binds(variant, cfg):
     """Issue #195: a short-syntax bind (or a long one without `bind:`) of a missing host path makes
     Docker create it, as a root-owned directory; inside the checkout that breaks the next git
     checkout that brings the file back. Every bind of a checkout path (outside data/) sets
     create_host_path: false, which `docker compose config` renders as a `bind` mapping without
-    create_host_path: true. A bind with no `bind` mapping at all is created like a short one."""
+    create_host_path: true. A bind with no `bind` mapping at all is created like a short one.
+    Returns the (service, target) of every checkout bind it checked."""
+    checked = []
     for name, svc in cfg["services"].items():
         for v in svc.get("volumes") or []:
             if v.get("type") != "bind":
                 continue
-            src = os.path.normpath(str(v.get("source", "")))
-            inside = os.path.commonpath([src, REPO]) == REPO if os.path.isabs(src) else True
-            in_data = os.path.isabs(src) and os.path.commonpath([src, DATA_TREE]) == DATA_TREE
-            if not inside or in_data:
+            src = str(v.get("source", ""))
+            if not in_checkout(src):
                 continue
+            checked.append((name, v.get("target")))
             opts = v.get("bind")
             if not isinstance(opts, dict) or opts.get("create_host_path", False) is not False:
                 fail(variant, f"{name}: bind {src} -> {v.get('target')} lets Docker create the path: "
                               f"use the long syntax with bind: {{ create_host_path: false }}")
             if not v.get("read_only"):
                 fail(variant, f"{name}: checkout path {src} must be mounted read-only")
+    return checked
+
+
+def check_pull_policy(variant, cfg, own=None):
+    """Our images exist only locally (release.sh obtains and verifies them first; build.sh builds
+    them): compose must never pull an intermission-* name from a registry (Docker Hub would be
+    asked for docker.io/library/intermission-*)."""
+    own = own_image_names() if own is None else own
+    for name, svc in cfg["services"].items():
+        repo = str(svc.get("image") or "").split(":")[0]
+        if (repo in own or repo.startswith("intermission-")) and svc.get("pull_policy") != "never":
+            fail(variant, f"{name}: image {svc.get('image')!r} needs pull_policy: never, "
+                          f"has {svc.get('pull_policy')!r}")
+
+
+def check_no_build(variant, cfg):
+    """Images come from build.sh or the verified registry set, never from `compose build`."""
+    for name, svc in cfg["services"].items():
+        if "build" in svc:
+            fail(variant, f"{name}: has build: (images come from deploy/build.sh or fetch-images.sh)")
+
+
+def check_top_level_binds(variant, cfg):
+    """Host paths reach containers only through service binds, which the checks above see: no
+    named volume backed by a bind (driver_opts o=bind), no file-based configs or secrets."""
+    for vol, spec in (cfg.get("volumes") or {}).items():
+        o = str(((spec or {}).get("driver_opts") or {}).get("o", ""))
+        if "bind" in o:
+            fail(variant, f"volume {vol}: driver_opts o={o!r} binds a host path")
+    for kind in ("configs", "secrets"):
+        for key, spec in (cfg.get(kind) or {}).items():
+            if (spec or {}).get("file"):
+                fail(variant, f"{kind} {key}: file {spec['file']!r} mounts a host file")
+
+
+RAW_IMAGE_LINE = re.compile(r"^\s*(?:-\s*)?image\s*:\s*(.*)$")
+RAW_IMAGE_KEY = re.compile(r"""(?:^|[\s{,])['"]?image['"]?\s*:""")
+OWN_RAW = re.compile(r"^(intermission-[a-z]+):\$\{TAG(?::\?[^}]*)?\}$")
+
+
+def check_raw_images(fname, text, own=None):
+    """The compose files as written: our images are literally intermission-<name>:${TAG} (or
+    ${TAG:?message}); no other image takes any part of its name from a variable, so the rendered
+    check above cannot be passed by an env file that happens to set it."""
+    own = own_image_names() if own is None else own
+    for n, line in enumerate(text.splitlines(), 1):
+        code = re.sub(r"(^|\s)#.*$", "", line)
+        m = RAW_IMAGE_LINE.match(code)
+        if not m:
+            if RAW_IMAGE_KEY.search(code):
+                errors.append(f"[{fname}:{n}] write image: on a line of its own: {line.strip()}")
+            continue
+        val = m.group(1).strip().strip("'\"")
+        if val.startswith("intermission-"):
+            mo = OWN_RAW.match(val)
+            if not mo or mo.group(1) not in own:
+                errors.append(f"[{fname}:{n}] our image must be written intermission-<name>:${{TAG}}: {val}")
+        elif "$" in val:
+            errors.append(f"[{fname}:{n}] image {val!r} uses a variable: only our images may (TAG)")
+
+
+def check_profile_coverage(variants, available):
+    """Every profile of every overlay set is rendered by some variant with that overlay set,
+    so a service in a new profile cannot escape every check. available: {overlays: profiles}."""
+    for overlays, profiles in available.items():
+        rendered = set()
+        for o, p in variants.values():
+            if tuple(o) == tuple(overlays):
+                rendered |= set(p)
+        missing = set(profiles) - rendered
+        if missing:
+            errors.append(f"[profiles] overlays {list(overlays) or ['(none)']}: profiles "
+                          f"{sorted(missing)} are never rendered (add them to VARIANTS)")
+
+
+def minimal_env(environ=None):
+    """The environment compose renders with: nothing from the caller's shell that compose would
+    read as a variable (TAG, RECS_*, COMPOSE_*), only what the docker CLI needs."""
+    environ = os.environ if environ is None else environ
+    env = {k: v for k, v in environ.items() if k in ("PATH", "HOME") or k.startswith("DOCKER_")}
+    env["TAG"] = TAG_SENTINEL
+    return env
+
+
+def checkout_bind_canary():
+    """Renders a tiny compose file and checks that check_checkout_binds flags its short-syntax and
+    its long-without-bind: checkout binds and not its create_host_path: false one, so a Compose
+    version that renders binds differently fails this gate instead of passing it."""
+    import tempfile
+    probe = os.path.join(DEPLOY, "canary-missing-path")
+    text = f"""services:
+  canary:
+    image: canary@sha256:{"0" * 64}
+    volumes:
+      - {probe}-short:/short:ro
+      - type: bind
+        source: {probe}-nobind
+        target: /nobind
+        read_only: true
+      - type: bind
+        source: {probe}-long
+        target: /long
+        read_only: true
+        bind: {{ create_host_path: false }}
+"""
+    with tempfile.TemporaryDirectory() as d:
+        f = os.path.join(d, "compose.yaml")
+        with open(f, "w") as fh:
+            fh.write(text)
+        out = subprocess.run(["docker", "compose", "-p", "canary", "-f", f, "config", "--format", "json"],
+                             check=True, capture_output=True, text=True, env=minimal_env(), cwd=d).stdout
+    saved = list(errors)
+    errors.clear()
+    checked = check_checkout_binds("canary", json.loads(out))
+    flagged = sorted({e.split(" -> ")[1].split(" ")[0] for e in errors if " -> " in e})
+    errors[:] = saved
+    if sorted(t for _, t in checked) != ["/long", "/nobind", "/short"] or flagged != ["/nobind", "/short"]:
+        errors.append(f"[canary] docker compose renders binds in a way this gate does not expect: "
+                      f"checked {checked}, flagged {flagged}, want /nobind and /short flagged, /long not")
 
 
 def bind_sources(cfg):
@@ -465,14 +622,32 @@ def check_alert_rule_format():
         errors.append("[alerts] no alerting rules found in deploy/alerts/*.yml")
 
 
+# Run on every rendered variant, each as check(variant, cfg).
+CHECKS = [check_image_pins, check_checkout_binds, check_pull_policy, check_no_build,
+          check_top_level_binds, check_monitoring_networks, check_egress, check_alerting]
+OVERLAYS = ("compose.dev.yaml", "compose.drill.yaml")
+
+
 def main():
     configs = {}
-    own = own_image_names()
+    checkout_bind_canary()
+    for fname in ("compose.yaml",) + OVERLAYS:
+        with open(os.path.join(DEPLOY, fname)) as f:
+            check_raw_images(fname, f.read())
+    check_profile_coverage(VARIANTS, {tuple(o): compose_profiles(o) for o in
+                                      [()] + [(x,) for x in OVERLAYS]})
     for variant, (overlays, profiles) in VARIANTS.items():
         cfg = compose_config(overlays, profiles)
         services = cfg["services"]
-        check_image_pins(variant, cfg, own)
-        check_checkout_binds(variant, cfg)
+        checked = {}
+        for check in CHECKS:
+            result = check(variant, cfg)
+            if check is check_checkout_binds:
+                checked = set(result)
+        # A path-resolution mismatch (the checkout seen under another name) would let every
+        # checkout bind look like an outside path and pass: one known bind must be seen.
+        if variant == "all-profiles" and ("prometheus", "/etc/prometheus/prometheus.yml") not in checked:
+            fail(variant, f"prometheus.yml is not seen as a checkout bind (checked {sorted(checked)})")
         for name, svc in services.items():
             check_service(variant, name, svc, cfg.get("networks") or {})
         for name, p in published(cfg):
@@ -494,9 +669,6 @@ def main():
                     "alertmanager"}
             if set(services) != want:
                 fail(variant, f"services are {sorted(services)}, want {sorted(want)}")
-        check_monitoring_networks(variant, cfg)
-        check_egress(variant, cfg)
-        check_alerting(variant, cfg)
         configs[variant] = cfg
         print(f"checked {variant}: {len(services)} services: {', '.join(sorted(services))}")
 
