@@ -8,19 +8,24 @@
 #   sudo deploy/firewall.sh status   # the live table, with drop counters
 #   sudo deploy/firewall.sh remove   # take the table away again
 #
-# apply and remove also leave a status file for Prometheus (node-exporter's textfile collector),
+# apply and remove also leave a status file for Prometheus (served by the firewall-exporter
+# container, a node-exporter that reads nothing else), in
 # /run/intermission-firewall-metrics/intermission_firewall.prom:
 #   intermission_firewall_loaded                      1 if the table is loaded after the run
 #   intermission_firewall_last_apply_status           0 if the last apply succeeded, else 1
 #   intermission_firewall_last_run_timestamp_seconds  when apply or remove last ran
 #   intermission_firewall_last_repair_timestamp_seconds  when an apply last found the table
-#                                                     changed or gone with unchanged settings
-#                                                     and loaded it again (0: never)
+#                                                     changed or gone since this script loaded
+#                                                     it, and loaded it again (0: never)
 # Alerts (deploy/alerts/intermission.yml): FirewallNotLoaded, FirewallRepaired and
 # FirewallStatusStale page (a stale file means the 15-minute timer is not running),
 # FirewallApplyFailed warns. Only root can write the directory, and its own exporter serves it
 # as its own scrape job, so a status file anywhere else cannot stand in for it. Writing it never
-# fails the command.
+# fails the command. The table is only looked at when apply or remove runs: this catches a
+# removed or edited table, and accidents (`systemctl restart nftables` flushes everything), not
+# root putting the table back before the next run.
+#
+# apply and remove hold a lock ($STATE.lock), so a manual run and the timer's never overlap.
 #
 # Why: the host shares a network whose router the owner does not administer, so the router
 # cannot isolate it. The host limits itself instead. A compromised container cannot reach the
@@ -69,15 +74,18 @@
 #                            firewall is loaded, and does not read this file's settings.
 #   RECS_FW_METRICS_DIR      where the status file goes (default
 #                            /run/intermission-firewall-metrics). For tests only: compose.yaml
-#                            mounts the default path into node-exporter.
+#                            mounts the default path into firewall-exporter.
+#   RECS_FW_LOCK_WAIT        seconds to wait for another apply or remove (default 120)
 set -Eeuo pipefail
-# Without this, bash turns -e off inside $(...): a failed step in render (which apply runs as
-# $(render)) would not stop it, and apply would load a ruleset with parts missing.
+# Without this, bash turns -e off inside $(...), and apply runs render as $(render): a failed
+# step there would not stop it. (-e is still off inside a substitution tested with ||, so each
+# step render captures also ends in an explicit `|| exit 1`.)
 shopt -s inherit_errexit
 
 TABLE=intermission_fw
 STATE="${RECS_FW_STATE:-/run/intermission-firewall.nft}"
 METRICS_DIR="${RECS_FW_METRICS_DIR:-/run/intermission-firewall-metrics}"
+LOCK_WAIT="${RECS_FW_LOCK_WAIT:-120}"
 EGRESS_BRIDGE="${RECS_FW_EGRESS_BRIDGE:-br-intm-egress}"
 # Unset means the default; set but empty is refused (render), not read as "no alerts bridge".
 ALERT_BRIDGE="${RECS_FW_ALERT_BRIDGE-br-intm-alerts}"
@@ -304,20 +312,23 @@ render() {
 	fi
 
 	local lan4=("${STATIC_LAN4[@]}") lan6=("${STATIC_LAN6[@]}") dns4=() dns6=() gw4=() gw6=()
-	local a extra=() rt dns uids
+	local a extra=() rt dns uids lr gws
 	# Each its own step, so a failure stops render (|| exit: apply runs render in a subshell).
+	# Captured first, never read from a process substitution, whose failure nothing would see.
 	rt="$(routes)" || exit 1
 	dns="$(resolvers)" || exit 1
 	uids="$(ntp_uids)" || exit 1
+	lr="$(lan_routes <<<"$rt")" || exit 1
+	gws="$(gateways <<<"$rt")" || exit 1
 	while read -r a; do
 		[[ -z $a ]] && continue
 		if is_v6 "$a"; then lan6+=("$a"); else lan4+=("$a"); fi
-	done < <(lan_routes <<<"$rt")
+	done <<<"$lr"
 	while read -r a; do
 		[[ -z $a ]] && continue
 		a="${a%%%*}"
 		if is_v6 "$a"; then gw6+=("$a"); else gw4+=("$a"); fi
-	done < <(gateways <<<"$rt")
+	done <<<"$gws"
 	read -r -a extra <<<"${RECS_FW_EXTRA_BLOCK:-}"
 	for a in "${extra[@]}"; do
 		if is_v4 "$a"; then lan4+=("$a")
@@ -429,9 +440,17 @@ status_on_exit() {
 	exit "$rc"
 }
 
+# take_lock: wait for any other apply or remove (the timer's, or one by hand) to finish.
+take_lock() {
+	exec 9>>"$STATE.lock"
+	flock -w "$LOCK_WAIT" 9 ||
+		die "another intermission-firewall apply or remove is still running after ${LOCK_WAIT}s ($STATE.lock)"
+}
+
 cmd_apply() {
 	[[ $EUID -eq 0 ]] || die "apply needs root"
 	trap status_on_exit EXIT
+	take_lock
 	need nft nftables
 	need ip iproute2
 	local new tmp
@@ -441,22 +460,29 @@ cmd_apply() {
 	printf '%s\n' "$new" >"$tmp"
 	nft -c -f "$tmp" || die "nft rejected the ruleset; nothing was changed"
 	warnings
-	# Skip only if the ruleset is the same AND the live table is still exactly what was loaded,
-	# so a flushed chain or a deleted rule gets repaired. Skipping keeps the drop counters.
-	if [[ -f $STATE && -f $STATE.live ]] && cmp -s "$tmp" "$STATE"; then
-		if [[ "$(live)" == "$(cat "$STATE.live")" ]]; then
-			echo "firewall: unchanged"
-			return 0
-		fi
-		# Same ruleset, but the live table is not what was loaded: deleted, flushed or edited
-		# by something else since. Put it back and record it (alert FirewallRepaired).
+	# The live table is not what this script last loaded: something else deleted, flushed or
+	# edited it since. Recorded whatever the new ruleset is (alert FirewallRepaired), so a
+	# change of settings or routes in the same window cannot hide it.
+	if [[ -f $STATE.live ]] && [[ "$(live)" != "$(cat "$STATE.live")" ]]; then
 		REPAIRED=1
 		warn "table inet $TABLE was changed or removed since it was applied: restoring it"
 	fi
+	# Skip only if the ruleset is the same AND the live table is still exactly what was loaded,
+	# so a flushed chain or a deleted rule gets repaired. Skipping keeps the drop counters.
+	if ((!REPAIRED)) && [[ -f $STATE && -f $STATE.live ]] && cmp -s "$tmp" "$STATE"; then
+		echo "firewall: unchanged"
+		return 0
+	fi
 	nft -f "$tmp"
+	# What was loaded, as nft lists it, first and atomically: a STATE.live that is missing,
+	# empty or out of date would read as tampering on the next run.
+	local lv
+	lv="$(live)"
+	[[ -n $lv ]] || die "table inet $TABLE does not list after loading it"
+	printf '%s\n' "$lv" >"$STATE.live.new"
+	chmod 0600 "$STATE.live.new"
+	mv -fT "$STATE.live.new" "$STATE.live"
 	install -m 0600 "$tmp" "$STATE"
-	live >"$STATE.live"
-	chmod 0600 "$STATE.live"
 	echo "firewall: applied table inet $TABLE (egress bridges $EGRESS_BRIDGE, $ALERT_BRIDGE, $VERIFY_BRIDGE)"
 	echo "  resolvers: $(resolvers | paste -sd ' ')"
 }
@@ -469,6 +495,7 @@ cmd_check() {
 
 cmd_remove() {
 	[[ $EUID -eq 0 ]] || die "remove needs root"
+	take_lock
 	need nft nftables
 	if nft list table inet "$TABLE" >/dev/null 2>&1; then
 		nft delete table inet "$TABLE"

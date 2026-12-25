@@ -206,24 +206,29 @@ These drops do not raise an alert yet. Whether the firewall is on does: every `a
 timer's, every 15 minutes) and every `remove` write a status file,
 `/run/intermission-firewall-metrics/intermission_firewall.prom`. Only root can write that
 directory. A container of its own, `firewall-exporter`, serves nothing else (mounted read-only),
-and Prometheus scrapes it as job `host-firewall`; the alerts read that job only, so a status file
-dropped anywhere else (the deploy user's `data/ops/textfile`, say) can raise them but never hide
-them. With the `monitoring` profile running:
+and Prometheus scrapes it as job `host-firewall`; the alerts read that job only, and the `node`
+job drops any `intermission_firewall_*` series, so a status file dropped anywhere else (the
+deploy user's `data/ops/textfile`, say) has no effect on them. `check_compose.py` keeps it so: no
+other service may answer to the exporter's name, no scrape job may set `honor_labels`, and
+Prometheus takes no pushed series. With the `monitoring` profile running:
 
 | Alert | Severity | Means | Do |
 | --- | --- | --- | --- |
 | `FirewallNotLoaded` | page | the table is gone: containers, recs-api included, can reach the LAN and the tailnet | `sudo systemctl start intermission-firewall.service`, then `sudo intermission-firewall check`; if apply fails, `journalctl -u intermission-firewall` |
 | `FirewallApplyFailed` | warn | the last apply was refused (usually a bad setting in `/etc/default/intermission-firewall`); the rules loaded before stay | `journalctl -u intermission-firewall`, fix the setting, start the service again |
-| `FirewallRepaired` | page (for an hour) | an apply found the table deleted, flushed or edited since it loaded it, with the same settings, and put it back. Nothing in the stack does that | find out who or what did, before anything else: `journalctl -u intermission-firewall` shows when, and `sudo journalctl --since -2h` around it. Root and the docker group can do it; so can `systemctl restart nftables` (it flushes the whole ruleset). If it is unexplained, treat it as a possible compromise (`take-offline.md`) |
-| `FirewallStatusStale` | page | no apply or remove for 45 minutes: the timer is stopped | `sudo systemctl start intermission-firewall.service intermission-firewall.timer` |
+| `FirewallRepaired` | page (for an hour; a reboot clears it early) | an apply found the table deleted, flushed or edited since it loaded it, and put it back. Nothing in the stack does that | find out who or what did, before anything else: `journalctl -u intermission-firewall` shows when, and `sudo journalctl --since -2h` around it. Root and the docker group can do it; so can `systemctl restart nftables` (it flushes the whole ruleset). One harmless cause: an nftables upgrade (`/var/log/apt/history.log`) that changes how `nft list` prints the table pages once. If it is unexplained, treat it as a possible compromise (`take-offline.md`) |
+| `FirewallStatusStale` | page | no apply or remove for 45 minutes, for 10 more (the Pi has no clock battery, so a boot can stamp a stale time until the next run): the timer is stopped | `sudo systemctl start intermission-firewall.service intermission-firewall.timer` |
 | `FirewallStatusMissing` | page | no status at all for 15 minutes: the installed script predates the status file, or `firewall-exporter` is down or cannot read the directory | install the current script ("Updating it"); `docker compose ps firewall-exporter`; `ls -ld /run/intermission-firewall-metrics` must show `root root` and `drwxr-xr-x` |
 
 `FirewallNotLoaded` is expected while the firewall is lifted for a local build (`deploy.md`,
 "Local builds under the host firewall") and clears once it is applied again. A table deleted some
 other way than `remove` (a bare `nft delete table`, say) with the timer still running comes back
 at the next apply, within 15 minutes, and `FirewallRepaired` pages; with the timer stopped too,
-`FirewallStatusStale` reports it within 45 minutes. The status is read only when apply or remove
-runs, so a table that is gone between two runs goes unseen until the next one.
+`FirewallStatusStale` reports it within the hour. The status is read only when apply or remove
+runs, so a table that is gone between two runs goes unseen until the next one, and one that root
+puts back exactly as it was before the next run goes unseen altogether: these alerts catch
+accidents and a table left off, not a careful root. `apply` and `remove` take a lock
+(`/run/intermission-firewall.nft.lock`), so one run by hand waits for the timer's.
 
 The exporter's bind mount holds on to the directory it saw when it started: if the directory is
 ever deleted and made again, restart `firewall-exporter` (otherwise `FirewallStatusStale` pages).
@@ -234,7 +239,8 @@ On a dev stack (`compose.dev.yaml`) it reads an empty directory under `data/dev`
 
 The unit runs the installed copy, not the checkout, and a deploy does not change it. A copy
 older than the status file writes none, so after deploying the commit that added it,
-`FirewallStatusMissing` pages within 15 minutes until the copy is updated. The easy
+`FirewallStatusMissing` pages within 15 minutes until the copy is updated (once Prometheus runs
+the new rules: `monitoring.md`, step 6). The easy
 way: re-run `sudo RECS_DATA_DIR=/srv/intermission/data deploy/host-setup.sh`, which shows the
 diff against the deployed commit's files and asks before replacing each one. By hand, install
 the deployed commit's copy (`HEAD`: `release.sh` checks it out), never the working tree, and

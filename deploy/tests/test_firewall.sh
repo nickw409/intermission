@@ -424,9 +424,19 @@ rc=0; run_probe api tcp 192.168.77.1 80 || rc=$?
 out="$(fw apply 2>&1)"
 grep -q applied <<<"$out" && ok "apply re-applied" || bad "apply after tampering: $out"
 repaired "flushed chain"
+# Each case starts from an old repair time, so "recorded" means this apply recorded it.
+old_repair() { sed -i 's/^\(intermission_firewall_last_repair_timestamp_seconds\) .*/\1 1/' "$RECS_FW_METRICS_DIR/intermission_firewall.prom"; }
+old_repair
 nft delete table inet intermission_fw
 fw apply >/dev/null 2>&1
 repaired "deleted table"
+# Deleted, and the settings changed before the next run: still a repair (the live table is not
+# what was loaded, whatever the new ruleset).
+old_repair
+nft delete table inet intermission_fw
+RECS_FW_EXTRA_BLOCK="203.0.113.99/32" fw apply >/dev/null 2>&1
+repaired "deleted table, then new settings"
+fw apply >/dev/null 2>&1
 REPAIR_TS="$(repair_ts)"
 rc=0; run_probe api tcp 192.168.77.1 80 || rc=$?
 ((rc == 1)) && ok "api -> router:80 blocked again" || bad "api -> router:80 rc=$rc after repair"
@@ -485,6 +495,24 @@ rc=0; run_probe api tcp 192.168.77.1 80 || rc=$?
 fw apply >/dev/null 2>&1 && ok "apply after remove" || bad "apply after remove failed"
 status 1 0 "apply after remove"
 not_repaired "apply after remove"
+
+echo "== apply and remove take a lock: a second one waits for the first"
+python3 - "$RECS_FW_STATE.lock" 10 <<'PY' &
+import fcntl, sys, time
+f = open(sys.argv[1], "a")
+fcntl.flock(f, fcntl.LOCK_EX)
+time.sleep(float(sys.argv[2]))
+PY
+holder=$!
+sleep 1
+REPAIR_TS="$(repair_ts)"
+RECS_FW_LOCK_WAIT=1 fw apply >"$tmp/out" 2>&1 && bad "apply ran while the lock was held" || ok "apply refused while the lock was held"
+grep -q 'another intermission-firewall' "$tmp/out" && ok "said why" || bad "no reason: $(cat "$tmp/out")"
+RECS_FW_LOCK_WAIT=1 fw remove >"$tmp/out" 2>&1 && bad "remove ran while the lock was held" || ok "remove refused while the lock was held"
+nft list table inet intermission_fw >/dev/null 2>&1 && ok "table still loaded" || bad "remove deleted the table without the lock"
+wait "$holder"
+fw apply >"$tmp/out" 2>&1 && ok "apply runs once the lock is free" || bad "apply after the lock: $(cat "$tmp/out")"
+grep -q unchanged "$tmp/out" && ok "nothing to repair" || bad "apply after the lock: $(cat "$tmp/out")"
 
 echo "== status file: a bad directory is never written through, and never fails apply"
 mkdir "$tmp/elsewhere"

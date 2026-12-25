@@ -120,8 +120,9 @@ groups:
           runbook: deploy/runbooks/firewall.md
 
       # An apply found the table deleted, flushed or edited since it loaded it (settings
-      # unchanged) and put it back. Nothing in the stack does that: someone with root or the
-      # docker group did, or another tool flushed the ruleset (`systemctl restart nftables`).
+      # unchanged or not) and put it back. Nothing in the stack does that: someone with root or
+      # the docker group did, or another tool flushed the ruleset (`systemctl restart nftables`);
+      # an nftables upgrade that changes how `nft list` prints the table also pages once.
       # Pages for an hour after each repair, so a table removed over and over keeps paging.
       - alert: FirewallRepaired
         expr: |
@@ -134,9 +135,12 @@ groups:
 
       # The timer applies every 15 minutes, so 45 minutes means it has stopped (or was stopped by
       # hand, e.g. for a local build, and nothing has run since). A firewall removed some other
-      # way than `intermission-firewall remove` then goes unnoticed until this fires.
+      # way than `intermission-firewall remove` then goes unnoticed until this fires. for: 10m
+      # because the Pi has no clock battery: the boot-time apply can stamp a stale time before
+      # NTP syncs, and the timer's run 5 minutes after boot rewrites it.
       - alert: FirewallStatusStale
         expr: time() - min(intermission_firewall_last_run_timestamp_seconds{job="host-firewall"}) > 45 * 60
+        for: 10m
         labels: { severity: page }
         annotations:
           summary: 'The host firewall has not reported for 45 minutes: is intermission-firewall.timer stopped?'

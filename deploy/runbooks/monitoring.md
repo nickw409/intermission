@@ -99,7 +99,16 @@ The steps below are what it does, for reference and for fixing a step by hand.
    sudo -u deploy -H docker compose -f deploy/compose.yaml --profile dashboards rm -sf grafana
    ```
    `release.sh` restarts only caddy, api and model: after a deploy that changes monitoring
-   files, run the `up -d` above again.
+   files, run the `up -d` above again, then recreate Prometheus. It reads its config and rules
+   only when it starts, and a checkout replaces those files, so a running one keeps the old
+   ones. Check that it has them:
+   ```bash
+   sudo -u deploy -H docker compose -f deploy/compose.yaml --profile monitoring up -d --force-recreate prometheus
+   curl -s http://127.0.0.1:9090/api/v1/targets | grep -o '"scrapePool":"[a-z-]*"\|"health":"[a-z]*"' | paste - -
+   curl -s http://127.0.0.1:9090/api/v1/rules | grep -o '"name":"Firewall[A-Za-z]*"' | sort -u
+   ```
+   Every job should show `"health":"up"`, `host-firewall` among them, and the second line
+   should list the five `Firewall*` alerts.
 7. **Check it** (the acceptance test):
    - Within 5 minutes Healthchecks shows the check as **up**.
    - Send a test alert. Your phone shows "Intermission firing: RunbookTest" within a minute,

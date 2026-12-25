@@ -167,7 +167,7 @@ production host every release needs a published image set:
    to `main` itself, so it has no `release` run). Lift the firewall for the build. While it is
    lifted, no container is kept off the LAN, the
    live recs-api included, so keep it short. `FirewallNotLoaded` pages for as long as it lasts,
-   and `FirewallStatusStale` too once it passes 45 minutes (both expected; they clear once the
+   and `FirewallStatusStale` too once it passes about an hour (both expected; they clear once the
    firewall is back). Stop the timer too: it
    re-applies the rules every 15 minutes, which would cut a long build off part-way. The
    `systemd-run` line arms a restore that runs by itself in 3 hours, in case the build fails or

@@ -272,6 +272,26 @@ def check_alerting(variant, cfg):
     for name, svc in services.items():
         if name in ("alertmanager", "prometheus") and svc.get("hostname"):
             fail(variant, f"{name}: sets hostname {svc['hostname']!r} (it would reach ntfy.sh)")
+    # No other service may answer to the firewall exporter's name, or it would serve the
+    # firewall's status in its place.
+    for name, svc in services.items():
+        if name == "firewall-exporter":
+            continue
+        names = {svc.get("hostname"), svc.get("container_name")}
+        for net in (svc.get("networks") or {}).values():
+            names |= set((net or {}).get("aliases") or [])
+        if "firewall-exporter" in names:
+            fail(variant, f"{name}: answers to the name firewall-exporter")
+    # Prometheus takes series only from its scrapes: no receiver anything on backend (recs-api)
+    # could push to, no admin or lifecycle API. A new flag has to be added here on purpose.
+    prom = services.get("prometheus")
+    if prom:
+        allowed = {"--config.file=/etc/prometheus/prometheus.yml", "--storage.tsdb.path=/prometheus",
+                   "--storage.tsdb.retention.time=30d", "--web.listen-address=0.0.0.0:9090",
+                   "--web.external-url=http://prometheus:9090"}
+        extra = [c for c in prom.get("command") or [] if c not in allowed]
+        if extra:
+            fail(variant, f"prometheus: flags not on the allowlist: {extra}")
 
 
 def check_monitoring_networks(variant, cfg):
@@ -334,6 +354,8 @@ def check_firewall_scrape():
     fw = by_name.get("host-firewall", "")
     if '"firewall-exporter:9100"' not in fw:
         errors.append("[prometheus] no job host-firewall scraping firewall-exporter:9100")
+    if "honor_labels" in text:
+        errors.append("[prometheus] honor_labels is set: a target could then claim job=\"host-firewall\"")
     node = by_name.get("node", "")
     if not re.search(r"metric_relabel_configs:\s*\n\s*- source_labels: \[__name__\]\s*\n\s*regex: intermission_firewall_\.\*\s*\n\s*action: drop", node):
         errors.append("[prometheus] the node job does not drop intermission_firewall_.* (metric_relabel_configs)")
