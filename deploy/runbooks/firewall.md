@@ -202,11 +202,28 @@ sudo journalctl -k | grep intermission-fw                         # what was dro
   allowing it.
 - `host_multicast` (not logged): mDNS, SSDP and the like; expected to grow.
 
-These drops do not raise an alert yet.
+These drops do not raise an alert yet. Whether the firewall is on does: every `apply` (the
+timer's, every 15 minutes) and every `remove` write a status file,
+`/run/intermission-firewall-metrics/intermission_firewall.prom`, that node-exporter reads (it is
+root's alone; `compose.yaml` mounts it read-only). With the `monitoring` profile running:
+
+| Alert | Severity | Means | Do |
+| --- | --- | --- | --- |
+| `FirewallNotLoaded` | page | the table is gone: containers, recs-api included, can reach the LAN and the tailnet | `sudo systemctl start intermission-firewall.service`, then `sudo intermission-firewall check`; if apply fails, `journalctl -u intermission-firewall` |
+| `FirewallApplyFailed` | warn | the last apply was refused (usually a bad setting in `/etc/default/intermission-firewall`); the rules loaded before stay | `journalctl -u intermission-firewall`, fix the setting, start the service again |
+| `FirewallStatusStale` | page | no apply or remove for 45 minutes: the timer is stopped | `sudo systemctl start intermission-firewall.service intermission-firewall.timer` |
+| `FirewallStatusMissing` | page | no status at all for 15 minutes: the installed script predates the status file, or node-exporter cannot read the directory | install the current script ("Updating it"); `ls -ld /run/intermission-firewall-metrics` must show `root root` and `drwxr-xr-x` |
+
+`FirewallNotLoaded` is expected while the firewall is lifted for a local build (`deploy.md`,
+"Local builds under the host firewall") and clears once it is applied again. A table deleted some
+other way than `remove` (a bare `nft delete table`, say) with the timer still running comes back
+at the next apply; with the timer stopped too, `FirewallStatusStale` reports it within 45 minutes.
 
 ## Updating it
 
-The unit runs the installed copy, not the checkout, and a deploy does not change it. The easy
+The unit runs the installed copy, not the checkout, and a deploy does not change it. A copy
+older than the status file writes none, so after deploying the commit that added it,
+`FirewallStatusMissing` pages within 15 minutes until the copy is updated. The easy
 way: re-run `sudo RECS_DATA_DIR=/srv/intermission/data deploy/host-setup.sh`, which shows the
 diff against the deployed commit's files and asks before replacing each one. By hand, install
 the deployed commit's copy (`HEAD`: `release.sh` checks it out), never the working tree, and
@@ -228,12 +245,17 @@ sudo systemctl disable --now intermission-firewall.timer intermission-firewall.s
 sudo intermission-firewall remove
 ```
 
+The firewall alerts then fire (`FirewallNotLoaded`, later `FirewallStatusStale`) for as long as
+it stays off: silence them in Alertmanager if that is meant.
+
 ## Tests
 
 `deploy/tests/test_firewall.sh` builds a fake host, four containers (one on each of the egress,
 alerts and verify bridges, one on `docker0`), a LAN, a tailnet peer and an internet from network namespaces. It checks that every path
 works without the rules, applies the real script, and checks each allowed and dropped path above
-over IPv4 and IPv6. It also checks re-applying, repair after tampering, bad settings and removal.
+over IPv4 and IPv6. It also checks re-applying, repair after tampering, bad settings and removal, and the status file
+each of them leaves (never written through a symlink). The alerts on that file are unit-tested in
+`deploy/tests/alerts.test.yml`.
 It never touches the machine's own firewall. The `deploy-config` job of `release.yml` runs it as
 root in Debian bookworm, the production host's nftables version.
 `deploy/tests/check_compose.py` checks that only recs-api joins `egress` and that it uses public

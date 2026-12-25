@@ -7,6 +7,9 @@
 #   recs_api_http_request_duration_seconds_bucket{route}  histogram
 #   intermission_job_last_status{task}                    0 = ok, 1 = failed   (deploy/nightly.sh)
 #   intermission_job_last_success_timestamp_seconds{task}                       (deploy/nightly.sh)
+#   intermission_firewall_loaded                          1 = table loaded      (deploy/firewall.sh)
+#   intermission_firewall_last_apply_status               0 = ok, 1 = failed    (deploy/firewall.sh)
+#   intermission_firewall_last_run_timestamp_seconds                            (deploy/firewall.sh)
 #   node_filesystem_*                                     node-exporter
 # The public /healthz is also watched every 5 minutes by the external uptime monitor, which
 # catches the case where this whole host (and Prometheus with it) is down.
@@ -90,6 +93,47 @@ groups:
         annotations:
           summary: 'The serving model artifact was trained by different training code (retrain recommended)'
           runbook: deploy/runbooks/deploy.md
+
+      # The host firewall (deploy/firewall.sh; status file in /run/intermission-firewall-metrics,
+      # written by every apply and remove). Not loaded: containers, the internet-facing recs-api
+      # included, can reach the LAN and the tailnet. Expected while it is lifted for a local build
+      # (deploy/runbooks/deploy.md); clears once it is applied again.
+      - alert: FirewallNotLoaded
+        expr: max(intermission_firewall_loaded) == 0
+        labels: { severity: page }
+        annotations:
+          summary: 'The host firewall is not loaded: containers can reach the LAN and the tailnet'
+          runbook: deploy/runbooks/firewall.md
+
+      # The settings in /etc/default/intermission-firewall were refused (or nft failed); the
+      # rules loaded before stay in place, but a new LAN prefix is not picked up.
+      - alert: FirewallApplyFailed
+        expr: max(intermission_firewall_last_apply_status) != 0
+        labels: { severity: warn }
+        annotations:
+          summary: 'The host firewall failed to apply on its last run (the rules loaded before stay in place)'
+          runbook: deploy/runbooks/firewall.md
+
+      # The timer applies every 15 minutes, so 45 minutes means it has stopped (or was stopped by
+      # hand, e.g. for a local build, and nothing has run since). A firewall removed some other
+      # way than `intermission-firewall remove` then goes unnoticed until this fires.
+      - alert: FirewallStatusStale
+        expr: time() - max(intermission_firewall_last_run_timestamp_seconds) > 45 * 60
+        labels: { severity: page }
+        annotations:
+          summary: 'The host firewall has not reported for 45 minutes: is intermission-firewall.timer stopped?'
+          runbook: deploy/runbooks/firewall.md
+
+      # No status at all: the installed /usr/local/sbin/intermission-firewall predates the status
+      # file, or node-exporter cannot read its directory. 15 minutes, so a restarted Prometheus
+      # that has not scraped yet stays quiet.
+      - alert: FirewallStatusMissing
+        expr: absent(intermission_firewall_last_run_timestamp_seconds)
+        for: 15m
+        labels: { severity: page }
+        annotations:
+          summary: 'No host firewall status reaches Prometheus: is the installed intermission-firewall current?'
+          runbook: deploy/runbooks/firewall.md
 
       - alert: NightlyJobStale
         expr: time() - max by (task) (intermission_job_last_success_timestamp_seconds{task=~"export|retrain|backup"}) > 36 * 3600

@@ -166,7 +166,8 @@ production host every release needs a published image set:
    pruned, and a commit that reached `main` only inside a promotion (a `dev` commit, never pushed
    to `main` itself, so it has no `release` run). Lift the firewall for the build. While it is
    lifted, no container is kept off the LAN, the
-   live recs-api included, and no alert notices, so keep it short. Stop the timer too: it
+   live recs-api included, so keep it short; `FirewallNotLoaded` pages for as long as it lasts
+   (expected; it clears once the firewall is back). Stop the timer too: it
    re-applies the rules every 15 minutes, which would cut a long build off part-way. The
    `systemd-run` line arms a restore that runs by itself in 3 hours, in case the build fails or
    the session drops before the last lines (if it fires mid-build, the build fails: start the

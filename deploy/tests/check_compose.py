@@ -11,7 +11,8 @@ Runs `docker compose config --format json` for each stack variant and checks:
     no-new-privileges, runs as a numeric non-root user, has a memory limit and rotated logs;
     nothing is privileged or shares host namespaces; the Docker socket is never mounted;
     recs-model has no network; read-only mounts stay read-only; node-exporter is on internal
-    networks only and never mounts the host root.
+    networks only and never mounts the host root; it reads the host firewall's status from
+    the directory deploy/firewall.sh writes (read-only).
   * dev overlay: its own project name (intermission-dev), no published port and no writable
     data path shared with production.
 
@@ -20,10 +21,24 @@ Usage: deploy/tests/check_compose.py   (uses deploy/.env.example; needs docker c
 import ipaddress
 import json
 import os
+import re
 import subprocess
 import sys
 
 DEPLOY = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def firewall_metrics_dir():
+    """The status directory deploy/firewall.sh writes by default (alerts FirewallNotLoaded,
+    FirewallStatusStale, FirewallStatusMissing read it through node-exporter)."""
+    with open(os.path.join(DEPLOY, "firewall.sh")) as f:
+        for line in f:
+            m = re.match(r'^METRICS_DIR="\$\{RECS_FW_METRICS_DIR:-(/[^}]+)\}"$', line.strip())
+            if m:
+                return m.group(1)
+    raise SystemExit("check_compose: no METRICS_DIR default in deploy/firewall.sh")
+
+
 ENV_EXAMPLE = os.path.join(DEPLOY, ".env.example")
 
 VARIANTS = {
@@ -47,6 +62,7 @@ READ_ONLY_MOUNTS = {
     ("node-exporter", "/host"),
     ("node-exporter", "/host/data"),
     ("node-exporter", "/textfile"),
+    ("node-exporter", "/textfile-firewall"),
     ("alertmanager", "/etc/alertmanager/alertmanager.yml"),
     ("alertmanager", "/etc/alertmanager/secrets"),
 }
@@ -262,6 +278,13 @@ def check_monitoring_networks(variant, cfg):
     for v in ne.get("volumes") or []:
         if v.get("source") == "/":
             fail(variant, "node-exporter mounts the host root filesystem")
+    want_src = firewall_metrics_dir()
+    fw = [v for v in ne.get("volumes") or [] if v.get("target") == "/textfile-firewall"]
+    if [v.get("source") for v in fw] != [want_src]:
+        fail(variant, f"node-exporter must mount {want_src} (deploy/firewall.sh's status) at "
+                      f"/textfile-firewall, got {[v.get('source') for v in fw]}")
+    if "--collector.textfile.directory=/textfile-firewall" not in (ne.get("command") or []):
+        fail(variant, "node-exporter does not read /textfile-firewall (--collector.textfile.directory)")
     prom = services.get("prometheus") or {}
     if not set(prom.get("networks") or {}) & set(ne.get("networks") or {}):
         fail(variant, "prometheus shares no network with node-exporter")

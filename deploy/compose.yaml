@@ -255,7 +255,9 @@ services:
     mem_limit: 512m
     pids_limit: 256
 
-  # Disk usage of the data filesystem and the nightly jobs' status files (textfile collector).
+  # Disk usage of the data filesystem and the nightly jobs' status files (textfile collector),
+  # plus the host firewall's status, which only root writes (deploy/firewall.sh; Docker creates
+  # the directory, root-owned, if the firewall has not yet run).
   # Only the data directory is mounted (never the host root), read-only, with rslave
   # propagation so mounts created under it later stay visible. Docker on WSL2 rejects rslave
   # here ("not a shared or slave mount"): set NODE_EXPORTER_DATA_PROPAGATION= (empty) in .env.
@@ -267,6 +269,7 @@ services:
     command:
       - --path.rootfs=/host
       - --collector.textfile.directory=/textfile
+      - --collector.textfile.directory=/textfile-firewall
       - --collector.disable-defaults
       - --collector.filesystem
       - --collector.textfile
@@ -275,6 +278,7 @@ services:
     volumes:
       - ${RECS_DATA_DIR:-../data}:/host/data:ro${NODE_EXPORTER_DATA_PROPAGATION-,rslave}
       - ${RECS_DATA_DIR:-../data}/ops/textfile:/textfile:ro
+      - /run/intermission-firewall-metrics:/textfile-firewall:ro
     networks: [metrics] # internal only: reachable by Prometheus alone, no egress
     mem_limit: 128m
     pids_limit: 64

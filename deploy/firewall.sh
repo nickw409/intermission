@@ -8,6 +8,16 @@
 #   sudo deploy/firewall.sh status   # the live table, with drop counters
 #   sudo deploy/firewall.sh remove   # take the table away again
 #
+# apply and remove also leave a status file for Prometheus (node-exporter's textfile collector),
+# /run/intermission-firewall-metrics/intermission_firewall.prom:
+#   intermission_firewall_loaded                      1 if the table is loaded after the run
+#   intermission_firewall_last_apply_status           0 if the last apply succeeded, else 1
+#   intermission_firewall_last_run_timestamp_seconds  when apply or remove last ran
+# Alerts (deploy/alerts/intermission.yml): FirewallNotLoaded and FirewallStatusStale page (a
+# stale file means the 15-minute timer is not running), FirewallApplyFailed warns. The
+# directory is root's alone, so no other account can fake the status; writing it never fails
+# the command.
+#
 # Why: the host shares a network whose router the owner does not administer, so the router
 # cannot isolate it. The host limits itself instead. A compromised container cannot reach the
 # LAN; only root on the host (or anyone in the docker group, which is root-equivalent) can lift
@@ -53,10 +63,14 @@
 #                            /run/intermission-firewall.nft). For tests only: deploy/lib.sh
 #                            looks at the default path to refuse local builds while this
 #                            firewall is loaded, and does not read this file's settings.
+#   RECS_FW_METRICS_DIR      where the status file goes (default
+#                            /run/intermission-firewall-metrics). For tests only: compose.yaml
+#                            mounts the default path into node-exporter.
 set -Eeuo pipefail
 
 TABLE=intermission_fw
 STATE="${RECS_FW_STATE:-/run/intermission-firewall.nft}"
+METRICS_DIR="${RECS_FW_METRICS_DIR:-/run/intermission-firewall-metrics}"
 EGRESS_BRIDGE="${RECS_FW_EGRESS_BRIDGE:-br-intm-egress}"
 # Unset means the default; set but empty is refused (render), not read as "no alerts bridge".
 ALERT_BRIDGE="${RECS_FW_ALERT_BRIDGE-br-intm-alerts}"
@@ -354,15 +368,62 @@ need() { command -v "$1" >/dev/null || die "$1 not found (install: $2)"; }
 # live: the loaded table without counters, to tell whether anyone changed it since apply.
 live() { nft -s list table inet "$TABLE" 2>/dev/null || true; }
 
+# write_status APPLY_STATUS: write the status file (see the top of this file). APPLY_STATUS is
+# 0 or 1, or "keep" for the value already there (remove is not an apply). Returns non-zero
+# without writing anything if the directory is not a real, root-owned directory that only
+# root can write: it is never followed through a symlink.
+write_status() {
+	local apply="$1" loaded=0 f="$METRICS_DIR/intermission_firewall.prom" t now
+	if command -v nft >/dev/null && nft list table inet "$TABLE" >/dev/null 2>&1; then loaded=1; fi
+	if [[ ! -e $METRICS_DIR && ! -L $METRICS_DIR ]]; then
+		mkdir -m 0755 -- "$METRICS_DIR" || return 1
+	fi
+	[[ -d $METRICS_DIR && ! -L $METRICS_DIR ]] || return 1
+	[[ "$(stat -c '%u %a' -- "$METRICS_DIR")" == "0 755" ]] || return 1
+	if [[ $apply == keep ]]; then
+		apply="$(sed -n 's/^intermission_firewall_last_apply_status \([01]\)$/\1/p' "$f" 2>/dev/null || true)"
+		apply="${apply:-0}"
+	fi
+	now="$(date +%s)" || return 1
+	t="$(mktemp -- "$METRICS_DIR/.tmp.XXXXXX")" || return 1
+	if ! printf '%s\n' \
+		"# HELP intermission_firewall_loaded 1 if the host firewall's table was loaded after its last run." \
+		"# TYPE intermission_firewall_loaded gauge" \
+		"intermission_firewall_loaded $loaded" \
+		"# HELP intermission_firewall_last_apply_status 0 if the last intermission-firewall apply succeeded, else 1." \
+		"# TYPE intermission_firewall_last_apply_status gauge" \
+		"intermission_firewall_last_apply_status $apply" \
+		"# HELP intermission_firewall_last_run_timestamp_seconds Unix time of the last apply or remove." \
+		"# TYPE intermission_firewall_last_run_timestamp_seconds gauge" \
+		"intermission_firewall_last_run_timestamp_seconds $now" >"$t" ||
+		! chmod 0644 -- "$t" || ! mv -f -- "$t" "$f"; then
+		rm -f -- "$t"
+		return 1
+	fi
+}
+
+# status_on_exit: apply's EXIT trap. Records the result whatever ended the run (a refused
+# setting dies inside render's command substitution, so only the exit status tells), then
+# exits with that status.
+APPLY_TMP=""
+status_on_exit() {
+	local rc=$?
+	trap - EXIT
+	[[ -z $APPLY_TMP ]] || rm -f -- "$APPLY_TMP"
+	write_status "$((rc == 0 ? 0 : 1))" ||
+		warn "could not write the status file in $METRICS_DIR (it must be a root-owned 0755 directory): the firewall alerts will report it as missing or stale"
+	exit "$rc"
+}
+
 cmd_apply() {
 	[[ $EUID -eq 0 ]] || die "apply needs root"
+	trap status_on_exit EXIT
 	need nft nftables
 	need ip iproute2
 	local new tmp
 	new="$(render)"
 	tmp="$(mktemp)"
-	# shellcheck disable=SC2064 # expand now: tmp is local
-	trap "rm -f '$tmp'" EXIT
+	APPLY_TMP="$tmp"
 	printf '%s\n' "$new" >"$tmp"
 	nft -c -f "$tmp" || die "nft rejected the ruleset; nothing was changed"
 	warnings
@@ -397,6 +458,8 @@ cmd_remove() {
 		echo "firewall: table inet $TABLE was not loaded"
 	fi
 	rm -f "$STATE" "$STATE.live"
+	write_status keep ||
+		warn "could not write the status file in $METRICS_DIR (it must be a root-owned 0755 directory)"
 }
 
 cmd_status() {

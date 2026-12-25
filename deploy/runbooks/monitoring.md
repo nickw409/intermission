@@ -168,7 +168,7 @@ monitoring volume is restored from somewhere else.
 | Target | What | Alerts |
 | --- | --- | --- |
 | `api:8081/metrics` (internal network) | requests by route and status, latency histogram per route, Go runtime and process memory | `SiteDown`, `High5xxRate`, `RecommendP99High` |
-| `node-exporter:9100` (internal `metrics` network) | the data filesystem (only `data/` is mounted); `data/ops/textfile/*.prom` from the nightly jobs, the drill and `release.sh` | `DiskAbove85Percent`, `JobFailed`, `NightlyJobStale`, `RestoreDrillStale`, `RetrainRequired`, `RetrainRecommended`, `ImageVerifyRefused` |
+| `node-exporter:9100` (internal `metrics` network) | the data filesystem (only `data/` is mounted); `data/ops/textfile/*.prom` from the nightly jobs, the drill and `release.sh`; the host firewall's status, `/run/intermission-firewall-metrics/*.prom` (root's, from `intermission-firewall`) | `DiskAbove85Percent`, `JobFailed`, `NightlyJobStale`, `RestoreDrillStale`, `RetrainRequired`, `RetrainRecommended`, `ImageVerifyRefused`, `FirewallNotLoaded`, `FirewallApplyFailed`, `FirewallStatusStale`, `FirewallStatusMissing` (`firewall.md`, "Watching it") |
 
 Rules: `deploy/alerts/intermission.yml`, checked in CI with `promtool check rules` and
 unit-tested with `promtool test rules deploy/tests/alerts.test.yml`. Firing alerts show at

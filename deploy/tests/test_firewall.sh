@@ -313,7 +313,22 @@ counter() {
 
 printf 'nameserver 127.0.0.53\nnameserver 192.168.77.1\nnameserver fd77::1%%up0\n' >"$tmp/resolv.conf"
 export RECS_FW_RESOLV_CONF="$tmp/resolv.conf" RECS_FW_STATE="$tmp/state.nft"
+export RECS_FW_METRICS_DIR="$tmp/metrics"
 fw() { "$here/firewall.sh" "$@"; }
+# metric NAME: its value in the status file node-exporter reads (empty if missing).
+metric() { sed -n "s/^$1 //p" "$RECS_FW_METRICS_DIR/intermission_firewall.prom" 2>/dev/null || true; }
+# status WANT_LOADED WANT_APPLY_STATUS WHAT: check the status file after a command.
+status() {
+	local loaded apply ts now
+	loaded="$(metric intermission_firewall_loaded)"
+	apply="$(metric intermission_firewall_last_apply_status)"
+	ts="$(metric intermission_firewall_last_run_timestamp_seconds)"
+	now="$(date +%s)"
+	[[ $loaded == "$1" ]] && ok "$3: loaded $loaded" || bad "$3: intermission_firewall_loaded is '$loaded', want $1"
+	[[ $apply == "$2" ]] && ok "$3: apply status $apply" || bad "$3: last_apply_status is '$apply', want $2"
+	[[ $ts =~ ^[0-9]+$ ]] && ((now - ts >= 0 && now - ts < 60)) && ok "$3: timestamp fresh" ||
+		bad "$3: last_run_timestamp is '$ts', now $now"
+}
 
 echo "== baseline: every target is reachable without the firewall"
 check_all baseline "$CASES"
@@ -326,6 +341,13 @@ fi
 echo "== apply"
 fw apply >"$tmp/out" 2>&1 && ok "exit 0" || { bad "apply failed: $(cat "$tmp/out")"; exit 1; }
 fw check && ok "check: loaded" || bad "check failed after apply"
+status 1 0 "apply"
+f="$RECS_FW_METRICS_DIR/intermission_firewall.prom"
+[[ "$(stat -c '%u %a' "$RECS_FW_METRICS_DIR")" == "0 755" ]] && ok "status dir root 0755" ||
+	bad "status dir is $(stat -c '%u %a' "$RECS_FW_METRICS_DIR")"
+[[ "$(stat -c '%u %a' "$f")" == "0 644" ]] && ok "status file root 0644" || bad "status file is $(stat -c '%u %a' "$f")"
+left="$(cd "$RECS_FW_METRICS_DIR" && shopt -s nullglob dotglob && echo *)"
+[[ $left == intermission_firewall.prom ]] && ok "no temporary files left" || bad "files in the status dir: $left"
 check_all firewall "$CASES"
 if ((FWTEST_REAL_ROOT)); then
 	check_all firewall "$NOBODY_CASES"
@@ -392,9 +414,11 @@ for bad_env in 'RECS_FW_DNS=1.2.3.4;drop' 'RECS_FW_DNS=0.0.0.0/0' 'RECS_FW_EXTRA
 	else ok "$bad_env refused"; fi
 done
 [[ "$(nft -s list table inet intermission_fw)" == "$before" ]] && ok "table unchanged" || bad "table changed"
+status 1 1 "refused settings"
 
 echo "== RECS_FW_EXTRA_BLOCK (e.g. the house's public IP)"
 RECS_FW_EXTRA_BLOCK="203.0.113.10/32" fw apply >/dev/null 2>&1
+status 1 0 "apply after a refused one"
 rc=0; run_probe api tcp 203.0.113.10 443 || rc=$?
 ((rc == 1)) && ok "api -> 203.0.113.10:443 now blocked" || bad "api -> 203.0.113.10:443 rc=$rc"
 fw apply >/dev/null 2>&1
@@ -405,10 +429,23 @@ grep -q 'chain container_to_lan' <<<"$out" && ok "status lists the table" || bad
 fw remove >/dev/null && ok "remove exit 0" || bad "remove failed"
 nft list table inet intermission_fw >/dev/null 2>&1 && bad "table still loaded" || ok "table gone"
 [[ ! -e $RECS_FW_STATE && ! -e $RECS_FW_STATE.live ]] && ok "state files gone" || bad "state files left"
+status 0 0 "remove"
 fw check 2>/dev/null && bad "check passed without the table" || ok "check fails without the table"
 rc=0; run_probe api tcp 192.168.77.1 80 || rc=$?
 ((rc == 0)) && ok "api -> router:80 open again" || bad "api -> router:80 rc=$rc after remove"
 fw apply >/dev/null 2>&1 && ok "apply after remove" || bad "apply after remove failed"
+status 1 0 "apply after remove"
+
+echo "== status file: a bad directory is never written through, and never fails apply"
+mkdir "$tmp/elsewhere"
+ln -s "$tmp/elsewhere" "$tmp/mlink"
+RECS_FW_METRICS_DIR="$tmp/mlink" fw apply >"$tmp/out" 2>&1 && ok "apply exit 0 with a symlinked status dir" ||
+	bad "apply failed with a symlinked status dir: $(cat "$tmp/out")"
+[[ -z "$(ls -A "$tmp/elsewhere")" ]] && ok "nothing written through the symlink" || bad "wrote through the symlink: $(ls -A "$tmp/elsewhere")"
+grep -q 'could not write' "$tmp/out" && ok "warned" || bad "no warning: $(cat "$tmp/out")"
+printf 'x\n' >"$tmp/mfile"
+RECS_FW_METRICS_DIR="$tmp/mfile" fw apply >"$tmp/out" 2>&1 && ok "apply exit 0 when the status dir is a file" ||
+	bad "apply failed when the status dir is a file: $(cat "$tmp/out")"
 
 echo "== default resolver files: Tailscale's backup is read (MagicDNS)"
 # A copy of /etc bind-mounted over it, private to this mount namespace, so the script's own
