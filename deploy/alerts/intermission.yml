@@ -139,7 +139,7 @@ groups:
       # hand, e.g. for a local build, and nothing has run since). A firewall removed some other
       # way than `intermission-firewall remove` then goes unnoticed until this fires. for: 10m
       # because the Pi has no clock battery: the boot-time apply can stamp a stale time before
-      # NTP syncs, and the timer's run 5 minutes after boot rewrites it.
+      # NTP syncs, and the timer runs again when the clock jumps (OnClockChange) to rewrite it.
       - alert: FirewallStatusStale
         expr: time() - min(intermission_firewall_last_run_timestamp_seconds{job="host-firewall"}) > 45 * 60
         for: 10m

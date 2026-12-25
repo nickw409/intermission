@@ -319,6 +319,10 @@ for u in intermission-firewall.service intermission-firewall.timer; do
   [[ -e "$S/enabled-$u" ]] && ok "$u enabled" || bad "$u not enabled"
 done
 [[ -e "$S/active-intermission-firewall.timer" ]] && ok "timer started" || bad "timer not started"
+# The Pi has no clock battery: a run before NTP syncs stamps an old time, and the status looks
+# hours old once the clock jumps (FirewallStatusStale). Only a run after the jump puts it right.
+grep -qx 'OnClockChange=yes' <(sed -n '/^\[Timer\]$/,/^\[/p' /etc/systemd/system/intermission-firewall.timer) \
+  && ok "the timer also runs when the clock jumps" || bad "the timer does not run when the clock jumps (OnClockChange=yes)"
 cmp -s /etc/systemd/system/docker.service.d/intermission-firewall.conf "$REPO/deploy/systemd/docker.service.d/intermission-firewall.conf" \
   && ok "Docker drop-in installed" || bad "Docker drop-in not installed"
 grep -q '^fw apply extra=203.0.113.7 dns= dropin=no$' "$S/log" && ok "applied with the settings, before the drop-in" || bad "apply: $(grep '^fw apply' "$S/log")"
