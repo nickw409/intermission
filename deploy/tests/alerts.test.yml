@@ -260,10 +260,10 @@ tests:
       - series: 'intermission_firewall_last_repair_timestamp_seconds{job="host-firewall"}'
         values: '0x15'
     alert_rule_test:
-      - eval_time: 2m
+      - eval_time: 3m
         alertname: FirewallNotLoaded
         exp_alerts: []
-      - eval_time: 5m
+      - eval_time: 4m
         alertname: FirewallNotLoaded
         exp_alerts:
           - exp_labels: { severity: page }
@@ -381,8 +381,8 @@ tests:
         exp_alerts: []
 
   # Nothing has written the status for more than 45 minutes: the timer was stopped (or the
-  # installed script predates the status file). The timer runs every 15 minutes; 40 minutes
-  # without a run is still quiet, 50 pages. The timestamp is frozen at 0 here, and the test
+  # installed script predates the status file). The timer runs every 15 minutes; 44 minutes
+  # without a run is still quiet, 46 pages. The timestamp is frozen at 0 here, and the test
   # starts at time 0, so its age is the eval time.
   - interval: 1m
     input_series:
@@ -393,17 +393,17 @@ tests:
       - series: 'intermission_firewall_last_run_timestamp_seconds{job="host-firewall"}'
         values: '0x60'
     alert_rule_test:
-      - eval_time: 40m
+      - eval_time: 44m
         alertname: FirewallStatusStale
         exp_alerts: []
-      - eval_time: 50m
+      - eval_time: 46m
         alertname: FirewallStatusStale
         exp_alerts:
           - exp_labels: { severity: page }
             exp_annotations:
               summary: 'The host firewall has not reported for 45 minutes: is intermission-firewall.timer stopped?'
               runbook: deploy/runbooks/firewall.md
-      - eval_time: 50m
+      - eval_time: 46m
         alertname: FirewallStatusMissing
         exp_alerts: []
 
@@ -412,10 +412,26 @@ tests:
   - interval: 1m
     input_series: []
     alert_rule_test:
-      - eval_time: 10m
+      - eval_time: 14m
         alertname: FirewallStatusMissing
         exp_alerts: []
-      - eval_time: 16m
+      - eval_time: 15m
+        alertname: FirewallStatusMissing
+        exp_alerts:
+          - exp_labels: { severity: page, job: host-firewall }
+            exp_annotations:
+              summary: 'No host firewall status reaches Prometheus: is the installed intermission-firewall current?'
+              runbook: deploy/runbooks/firewall.md
+
+  # It is the run timestamp that must be there: the other two alone do not count.
+  - interval: 1m
+    input_series:
+      - series: 'intermission_firewall_loaded{job="host-firewall"}'
+        values: '1x30'
+      - series: 'intermission_firewall_last_apply_status{job="host-firewall"}'
+        values: '0x30'
+    alert_rule_test:
+      - eval_time: 20m
         alertname: FirewallStatusMissing
         exp_alerts:
           - exp_labels: { severity: page, job: host-firewall }

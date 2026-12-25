@@ -355,6 +355,13 @@ echo "== apply"
 fw apply >"$tmp/out" 2>&1 && ok "exit 0" || { bad "apply failed: $(cat "$tmp/out")"; exit 1; }
 fw check && ok "check: loaded" || bad "check failed after apply"
 status 1 0 "apply"
+# apply's own temporary ruleset file is gone afterwards, also after a refused apply.
+mkdir "$tmp/tmpd"
+TMPDIR="$tmp/tmpd" fw apply >/dev/null 2>&1
+TMPDIR="$tmp/tmpd" RECS_FW_TAILSCALE_PORT=99999 fw apply >/dev/null 2>&1 || true
+TMPDIR="$tmp/tmpd" RECS_FW_EXTRA_BLOCK=bogus fw apply >/dev/null 2>&1 || true
+[[ -z "$(ls -A "$tmp/tmpd")" ]] && ok "apply leaves no temporary file" || bad "left in TMPDIR: $(ls -A "$tmp/tmpd")"
+fw apply >/dev/null 2>&1
 [[ "$(repair_ts)" == 0 ]] && ok "first apply: repair timestamp 0" || bad "first apply: last_repair_timestamp is '$(repair_ts)'"
 f="$RECS_FW_METRICS_DIR/intermission_firewall.prom"
 [[ "$(stat -c '%u %a' "$RECS_FW_METRICS_DIR")" == "0 755" ]] && ok "status dir root 0755" ||
@@ -430,11 +437,12 @@ for bad_env in 'RECS_FW_DNS=1.2.3.4;drop' 'RECS_FW_DNS=0.0.0.0/0' 'RECS_FW_EXTRA
 	'RECS_FW_TAILSCALE_PORT=99999' 'RECS_FW_EGRESS_BRIDGE=br-"x"' 'RECS_FW_ALERT_BRIDGE=br-"x"' \
 	'RECS_FW_ALERT_BRIDGE=br-intm-alerts-too-long' 'RECS_FW_ALERT_BRIDGE=' \
 	'RECS_FW_ALERT_BRIDGE=br-intm-egress' 'RECS_FW_EGRESS_BRIDGE=br-intm-verify' 'RECS_FW_ALERT_BRIDGE=br-intm-verify'; do
+	fw apply >/dev/null 2>&1 # a good apply first, so each case's status 1 is its own
 	if env "$bad_env" "$here/firewall.sh" apply >"$tmp/out" 2>&1; then bad "$bad_env accepted"
 	else ok "$bad_env refused"; fi
+	status 1 1 "$bad_env"
 done
 [[ "$(nft -s list table inet intermission_fw)" == "$before" ]] && ok "table unchanged" || bad "table changed"
-status 1 1 "refused settings"
 # A setting refused inside a nested step (resolvers, not render itself) is recorded too.
 fw apply >/dev/null 2>&1
 RECS_FW_DNS='0.0.0.0/0' fw apply >/dev/null 2>&1 && bad "RECS_FW_DNS=0.0.0.0/0 accepted" || ok "RECS_FW_DNS=0.0.0.0/0 refused"
@@ -465,10 +473,11 @@ fw apply >/dev/null 2>&1
 echo "== status, remove, check"
 out="$(fw status)"
 grep -q 'chain container_to_lan' <<<"$out" && ok "status lists the table" || bad "status"
+RECS_FW_TAILSCALE_PORT=99999 fw apply >/dev/null 2>&1 && bad "bad port accepted" || true
 fw remove >/dev/null && ok "remove exit 0" || bad "remove failed"
 nft list table inet intermission_fw >/dev/null 2>&1 && bad "table still loaded" || ok "table gone"
 [[ ! -e $RECS_FW_STATE && ! -e $RECS_FW_STATE.live ]] && ok "state files gone" || bad "state files left"
-status 0 0 "remove"
+status 0 1 "remove (keeps the failed apply's status)"
 not_repaired "remove"
 fw check 2>/dev/null && bad "check passed without the table" || ok "check fails without the table"
 rc=0; run_probe api tcp 192.168.77.1 80 || rc=$?
