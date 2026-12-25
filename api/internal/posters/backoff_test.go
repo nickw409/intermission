@@ -527,18 +527,27 @@ func TestConcurrent429sOnePause(t *testing.T) {
 		<-release // let the requests pile up, then answer them all at once
 		tooMany("20")(w, r)
 	})
+	// Posters 10-29 and details 30-49: fixture movies, none of them the 8
+	// and 9 that pausedFor probes (a movie that got a 429 is remembered).
+	const n = 40
 	var wg sync.WaitGroup
-	for id := 1; id <= 20; id++ {
+	for id := 10; id < 30; id++ {
 		wg.Add(2)
 		go func() { defer wg.Done(); e.poster(strconv.Itoa(id)) }()
 		go func() { defer wg.Done(); e.details(strconv.Itoa(id + 20)) }()
 	}
-	deadline := time.Now().Add(5 * time.Second)
-	for e.tmdb.apiHits.Load() < 2 && time.Now().Before(deadline) {
+	// Nothing is paused before the first answer, so every request reaches
+	// TMDB; wait until all of them are there.
+	deadline := time.Now().Add(10 * time.Second)
+	for e.tmdb.apiHits.Load() < n && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
 	}
+	piled := e.tmdb.apiHits.Load()
 	close(release)
 	wg.Wait()
+	if piled < n {
+		t.Fatalf("only %d of %d requests reached TMDB before the deadline", piled, n)
+	}
 	if n := pauseLogs(e); n != 1 {
 		t.Errorf("pause logged %d times, want once", n)
 	}
@@ -566,5 +575,41 @@ func TestRepeated429DoesNotBackOff(t *testing.T) {
 			t.Fatalf("429 %d: asked again within busyTTL", i+1)
 		}
 		clk.advance(time.Second)
+	}
+}
+
+// 5xx, 5xx, 429, 5xx on one movie: the 429 waits busyTTL and leaves the
+// streak alone (neither reset nor grown), so the next 5xx continues it.
+func TestBusyStreakSurvives429(t *testing.T) {
+	clk := &testClock{t: time.Unix(clockStart, 0)}
+	e := newEnv(t, setup{key: testKey, now: clk.now})
+	busy := func(w http.ResponseWriter, r *http.Request) { http.Error(w, "busy", http.StatusServiceUnavailable) }
+	for i, step := range []struct {
+		answer http.HandlerFunc
+		wait   time.Duration
+	}{
+		{busy, busyTTL},
+		{busy, 2 * busyTTL},
+		{tooMany("1"), busyTTL},
+		{busy, 4 * busyTTL},
+	} {
+		e.tmdb.setAPI(step.answer)
+		hits := e.tmdb.apiHits.Load()
+		e.poster("7")
+		if e.tmdb.apiHits.Load() != hits+1 {
+			t.Fatalf("answer %d: TMDB not asked", i+1)
+		}
+		clk.advance(step.wait - time.Second)
+		e.poster("7")
+		if e.tmdb.apiHits.Load() != hits+1 {
+			t.Fatalf("answer %d: asked again within %v", i+1, step.wait-time.Second)
+		}
+		clk.advance(time.Second)
+	}
+	// And not longer: had the 429 grown the streak, this would wait 240 s.
+	hits := e.tmdb.apiHits.Load()
+	e.poster("7")
+	if e.tmdb.apiHits.Load() != hits+1 {
+		t.Fatal("the 5xx after the 429 waited longer than 120 s")
 	}
 }

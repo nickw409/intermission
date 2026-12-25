@@ -31,13 +31,16 @@ import (
 //     movie, no TMDB id, no TMDB poster, a failed fetch; 10 minutes, or
 //     30 seconds after a busy TMDB, doubling for each 5xx, 408 or 425 in
 //     a row up to 10 minutes) stop here too.
-//  2. A token is taken from a global lookup limiter, then the TMDB ID comes
-//     from the movie cache (moviecache; recs-model fills misses). The
-//     limiter comes first so a loop over random IDs can't turn into a flood
-//     of recs-model calls.
-//  3. One token is taken from a global upstream limiter, so a crawler can't
-//     drain the TMDB quota or churn the disk cache. After a TMDB 429 no
-//     token is given for a while (Retry-After, at most a minute; pause.go).
+//  2. If TMDB requests are paused after a 429 (Retry-After, at most a
+//     minute; pause.go), the request stops here, before any token or
+//     lookup is spent. Otherwise a token is taken from a global lookup
+//     limiter, then the TMDB ID comes from the movie cache (moviecache;
+//     recs-model fills misses). The limiter comes first so a loop over
+//     random IDs can't turn into a flood of recs-model calls.
+//  3. One token is taken from a global upstream limiter (none while
+//     paused), so a crawler can't drain the TMDB quota or churn the disk
+//     cache. Each TMDB request also checks the pause, so a pause that
+//     starts mid-fetch stops it.
 //  4. TMDB's API gives the poster path for the movie; the path must look
 //     like "/<letters, digits, _ or ->.jpg".
 //  5. The w342 image is fetched from TMDB's image host, size-capped and
@@ -77,13 +80,14 @@ var UpstreamLimit = ratelimit.Config{Every: 100 * time.Millisecond, Burst: 20}
 var LookupLimit = ratelimit.Config{Every: 25 * time.Millisecond, Burst: 100}
 
 // Negative cache: how long a movie without a poster is remembered, and how
-// many such movies at most. A movie whose fetch met a busy TMDB (429 or
-// 5xx) is remembered only for busyTTL: long enough that a client looping on
-// it can't hammer TMDB, short enough that the poster shows up soon after
-// TMDB recovers. Each further busy answer in a row other than a 429 (which
-// pauses all of TMDB instead; pause.go) doubles that, up to negativeTTL, so
-// a movie TMDB keeps failing on isn't retried every busyTTL forever; a
-// success starts it over.
+// many such movies at most. A movie whose fetch met a busy TMDB (isBusy: a
+// 429, 5xx, 408 or 425) is remembered only for busyTTL: long enough that a
+// client looping on it can't hammer TMDB, short enough that the poster
+// shows up soon after TMDB recovers. Each further 5xx, 408 or 425 in a row
+// doubles that, up to negativeTTL, so a movie TMDB keeps failing on isn't
+// retried every busyTTL forever; a success starts it over. A 429 stays at
+// busyTTL and leaves the streak alone: the global pause (pause.go) handles
+// it.
 const (
 	negativeTTL     = 10 * time.Minute
 	busyTTL         = 30 * time.Second

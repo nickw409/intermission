@@ -44,9 +44,11 @@ import (
 // cast) with 200, so the movie page just shows less. Nothing here ever
 // answers 5xx. A TMDB answer with nothing usable is treated like "no
 // details" (remembered for negativeTTL, never written to disk). Failures
-// are remembered and cached by browsers exactly as for posters (busyTTL
-// for a TMDB 429 or 5xx, doubling for each in a row; no-store when our own
-// budget ran out or TMDB's 429 pause is on; see failureCacheControl).
+// are remembered and cached by browsers exactly as for posters: busyTTL
+// for a TMDB 5xx, 408 or 425, doubling for each in a row; busyTTL, without
+// doubling, for a 429 (which also pauses all TMDB requests; pause.go);
+// no-store when our own budget ran out or the pause is on (see
+// failureCacheControl).
 
 // Limits on details.
 const (

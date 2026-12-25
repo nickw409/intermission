@@ -12,9 +12,9 @@ import (
 // It holds at most max IDs; the oldest additions go first.
 //
 // It also counts, per movie, how many fetches in a row met a busy TMDB
-// (5xx, 408 or 425; a 429 pauses all of TMDB instead; see addBusy), so a movie that keeps failing is retried less
-// and less often. Those counts are bounded by max too, oldest-updated
-// first.
+// (5xx, 408 or 425; a 429 pauses all of TMDB instead; see addBusy), so a
+// movie that keeps failing is retried less and less often. Those counts
+// are bounded by max too, oldest-updated first.
 type negCache struct {
 	mu    sync.Mutex
 	ttl   time.Duration
