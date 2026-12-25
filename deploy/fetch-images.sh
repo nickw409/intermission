@@ -14,10 +14,11 @@
 #      and logged in Rekor,
 #   4. only when all five verify, tags each one intermission-<name>:<sha7> (what release.sh uses).
 #
-# Exit codes (nothing is tagged on any failure; the pulled GHCR references are removed again):
+# Exit codes (nothing is tagged on any failure; the pulled GHCR references are removed again, unless
+# release.sh's time limit stops this script first: they then stay, under their ghcr.io names, unused):
 #   0  all five verified and tagged
 #   1  error: no permission to reach the Docker daemon (not the deploy user), an unknown commit,
-#      a failed tag, or cosign's network (below) cannot be inspected or created, or exists with
+#      a full disk, a failed tag, or cosign's network (below) cannot be inspected or created, or exists with
 #      other settings. release.sh stops; a local build could not do better.
 #   2  not available: an image is not published (yet), the package is not public, or the
 #      registry cannot be reached. release.sh builds locally instead (deploy/build.sh), unless
@@ -108,6 +109,9 @@ for name in "${IMAGES[@]}"; do
     if docker_denied "$pull_out"; then
       die "cannot reach the Docker daemon (permission denied): run this as the deploy user, or another member of the docker group"
     fi
+    if grep -qi 'no space left on device' <<<"$pull_out"; then
+      die "the disk is full: could not pull $ref"
+    fi
     log "no published image $ref (not published yet, the package is not public, or no network)"
     exit 2
   fi
@@ -138,6 +142,8 @@ for name in "${IMAGES[@]}"; do
       "$digest_ref" 2>&1)"; then
     printf '%s\n' "$out" | tail -n 5 >&2
     log "REFUSED $digest_ref: no valid signature from the release workflow for commit $full"
+    # Before the cleanup: release.sh's time limit may stop this script during it (obtain_images).
+    [[ -z "${INTERMISSION_REFUSED_FILE:-}" ]] || echo refused > "$INTERMISSION_REFUSED_FILE"
     cleanup_pulled
     exit 3
   fi

@@ -92,7 +92,7 @@ if [[ $rc -eq 0 ]]; then
   bad "second holder got the lock: $out"
 else
   [[ $rc -eq 75 ]] && ok "busy lock: exit 75 (temporary)" || bad "busy lock: exit $rc"
-  grep -q 'holder' <<<"$out" && ok "second operation refused, names the holder" || ok "second operation refused"
+  grep -q 'holder' <<<"$out" && ok "second operation refused, names the holder" || bad "holder not named: $out"
 fi
 wait "$holder"
 out="$(run_lib 'acquire_lock outer 1; bash -c "source \"$DEPLOY_DIR/lib.sh\"; acquire_lock inner 1; echo NESTED"')"
@@ -100,14 +100,29 @@ grep -q NESTED <<<"$out" && ok "nested script reuses the held lock" || bad "nest
 out="$(run_lib 'acquire_lock again 1; echo GOT')"
 grep -q GOT <<<"$out" && ok "lock free again after the holder exits" || bad "lock not released: $out"
 
+out="$(run_lib 'acquire_lock x notanumber; echo GOT')"; rc=$?
+[[ $rc -eq 1 && "$out" != *GOT* ]] && ok "flock error: exit 1, not taken for a busy lock" || bad "flock error: rc=$rc $out"
+
 echo "== limit"
+# A command that ignores TERM takes the 10 s until KILL: started here, checked at the end.
+run_lib "rc=0; limit 1 bash -c 'trap \"\" TERM; sleep 25' || rc=\$?; timed_out \$rc && echo timed_out=\$rc" > "$tmp/stubborn" </dev/null &
+stubborn=$! stubborn_from=$SECONDS
 out="$(run_lib 'rc=0; limit 5 bash -c "echo hi; exit 3" || rc=$?; echo "rc=$rc"')"
 [[ "$out" == $'hi\nrc=3' ]] && ok "within the limit: output and exit code kept" || bad "within: $out"
 s=$SECONDS
-out="$(run_lib "rc=0; limit 1 bash -c 'sleep 30 & echo \$! > \"$tmp/child\"; wait' || rc=\$?; echo rc=\$rc")"
+out="$(run_lib "rc=0; limit 1 bash -c 'sleep 30 >/dev/null 2>&1 & echo \$! > \"$tmp/child\"; wait' || rc=\$?; echo rc=\$rc" </dev/null)"   # not a terminal, whoever runs this
 [[ "$out" == *rc=124* && $((SECONDS - s)) -lt 10 ]] && ok "over the limit: exit 124" || bad "over: $out ($((SECONDS - s)) s)"
 sleep 0.2
 [[ -s "$tmp/child" ]] && ! kill -0 "$(cat "$tmp/child")" 2>/dev/null && ok "its children are stopped too" || bad "child $(cat "$tmp/child") survived"
+
+out="$(run_lib "acquire_lock x 1; limit 5 bash -c '[[ ! -e /proc/self/fd/9 ]] && echo CLOSED'")"
+[[ "$out" == *CLOSED* ]] && ok "the command does not inherit the lock" || bad "lock inherited: $out"
+for v in RECS_UP_TIMEOUT=5min RECS_SMOKE_TIMEOUT=0 RECS_CHECK_TIMEOUT=-1; do
+  out="$(env "$v" bash -c "source '$here/lib.sh'; require_limits; echo GOT" 2>&1)"; rc=$?
+  [[ $rc -eq 1 && "$out" == *"${v%%=*}"* && "$out" != *GOT* ]] && ok "require_limits refuses $v" || bad "$v: rc=$rc $out"
+done
+out="$(RECS_UP_TIMEOUT=5 run_lib 'require_limits; echo GOT')"
+[[ "$out" == GOT ]] && ok "require_limits accepts whole seconds" || bad "valid limit: $out"
 
 echo "== training_changed"
 # A throwaway repository: base commit, then one commit outside the training source, then one
@@ -365,6 +380,10 @@ out="$(env "${scrub[@]}" PATH="$tmp/lbin:$PATH" STUB_SUDO_LOG="$tmp/sudo.log" ST
   timeout 10 "$tmp/lbin/target" 'a b' '' 2>&1)"
 grep -qxF 'ran as deploy: [a b] []' <<<"$out" && [[ "$(wc -l < "$tmp/sudo.log")" -eq 1 ]] \
   && ok "root re-run: runs once, as deploy, no loop" || bad "loop check: $out (sudo calls: $(wc -l < "$tmp/sudo.log"))"
+
+echo "== limit: a command that ignores TERM"
+wait "$stubborn"
+[[ "$(tail -n 1 "$tmp/stubborn")" == timed_out=137 && $((SECONDS - stubborn_from)) -ge 1 ]] && ok "killed, and counted as timed out" || bad "stubborn: $(cat "$tmp/stubborn")"
 
 if [[ $fails -gt 0 ]]; then
   echo "FAIL: $fails lib check(s) failed" >&2

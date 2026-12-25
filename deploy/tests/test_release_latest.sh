@@ -59,7 +59,7 @@ printf '#!/usr/bin/env bash\nexit 1\n' > "$tmp/bin/docker"
 # No host firewall timer here, whatever the machine running the tests has (lib.sh asks before a build).
 printf '#!/usr/bin/env bash\nexit 3\n' > "$tmp/bin/systemctl"
 chmod +x "$tmp/bin/systemctl"
-printf '#!/usr/bin/env bash\necho "fetch $1" >> "$STUB_LOG"\n[[ -z "${STUB_FETCH_HANG:-}" ]] || sleep 8\nexit "${STUB_FETCH_RC:-0}"\n' > "$tmp/repo/deploy/fetch-images.sh"
+printf '#!/usr/bin/env bash\necho "fetch $1" >> "$STUB_LOG"\n[[ -z "${STUB_FETCH_HANG:-}" ]] || sleep 8\n[[ -z "${STUB_FETCH_REFUSE_HANG:-}" ]] || { echo refused > "$INTERMISSION_REFUSED_FILE"; sleep 8; }\nexit "${STUB_FETCH_RC:-0}"\n' > "$tmp/repo/deploy/fetch-images.sh"
 printf '#!/usr/bin/env bash\necho "build $1" >> "$STUB_LOG"\nexit 0\n' > "$tmp/repo/deploy/build.sh"
 chmod +x "$tmp/bin/curl" "$tmp/bin/docker" "$tmp/repo/deploy/fetch-images.sh" "$tmp/repo/deploy/build.sh"
 
@@ -145,7 +145,7 @@ echo "== more runs than one page: stops, never skips back"
 printf '{"total_count": 150, "workflow_runs": [%s]}' "$(IFS=,; printf '%s' "${green[*]}" | sed "s/@SHA@/$(c 4)/g")" > "$tmp/stub/$(c 4).json"
 runs 3 "${green[@]}"
 pick
-[[ $rc -ne 0 && -z "$out" ]] && ok "exit non-zero, nothing chosen" || bad "rc=$rc out=$out"
+[[ $rc -eq 1 && -z "$out" ]] && ok "exit 1, nothing chosen" || bad "rc=$rc out=$out"
 [[ "$(wc -l < "$tmp/log")" -eq 1 ]] && ok "stopped at the paged commit" || bad "calls: $(wc -l < "$tmp/log")"
 
 echo "== control characters in API text never reach the log"
@@ -195,14 +195,41 @@ rel "$(c 2 | cut -c1-7)" -- STUB_FETCH_RC=2
 grep -q "only deploys verified registry images" <<<"$out" && ok "reason logged" || bad "out: $out"
 
 rel "$(c 2 | cut -c1-7)" --no-rollback -- STUB_FETCH_RC=2
-[[ $rc -ne 0 && "$(called build)" -eq 0 ]] && ok "--no-rollback without SHA: same rules" || bad "rc=$rc log: $(tr '\n' '|' < "$tmp/log")"
+[[ $rc -eq 75 && "$(called build)" -eq 0 ]] && ok "--no-rollback without SHA: same rules" || bad "rc=$rc log: $(tr '\n' '|' < "$tmp/log")"
 
 rel "$(c 2 | cut -c1-7)" -- STUB_API_FAIL="$(c 4)"
 [[ $rc -eq 75 && "$(called fetch)" -eq 0 ]] && ok "GitHub API down: release.sh exits 75" || bad "rc=$rc out: $out"
 git -C "$tmp/repo" remote set-url origin "$tmp/gone.git"
 rel "$(c 2 | cut -c1-7)"
 [[ $rc -eq 75 && "$(called fetch)" -eq 0 ]] && ok "git fetch fails: release.sh exits 75" || bad "rc=$rc out: $out"
+rel "$(c 2 | cut -c1-7)" "$(c 3)"
+grep -q 'WARNING: git fetch failed' <<<"$out" && [[ $rc -eq 1 && "$(called fetch)" -eq 1 ]] && ok "git fetch fails with a SHA: a warning only" || bad "rc=$rc out: $out"
 git -C "$tmp/repo" remote set-url origin "$tmp/origin.git"
+# git on PATH that stalls, or fails on a full disk, in fetch.
+mkdir -p "$tmp/gitwrap"
+cat > "$tmp/gitwrap/git" <<EOF
+#!/usr/bin/env bash
+if [[ " \$* " == *" fetch "* ]]; then
+  [[ "\$STUB_GIT" != hang ]] || sleep 8
+  [[ "\$STUB_GIT" != full ]] || { echo "fatal: write error: No space left on device" >&2; exit 128; }
+fi
+exec $(command -v git) "\$@"
+EOF
+chmod +x "$tmp/gitwrap/git"
+rel "$(c 2 | cut -c1-7)" -- PATH="$tmp/gitwrap:$tmp/bin:$PATH" STUB_GIT=hang RECS_QUICK_TIMEOUT=2
+[[ $rc -eq 75 && "$(called fetch)" -eq 0 ]] && ok "git fetch hangs: stopped, exit 75" || bad "rc=$rc out: $out"
+rel "$(c 2 | cut -c1-7)" -- PATH="$tmp/gitwrap:$tmp/bin:$PATH" STUB_GIT=full
+[[ $rc -eq 1 && "$(called fetch)" -eq 0 ]] && ok "git fetch on a full disk: exit 1" || bad "rc=$rc out: $out"
+rel "$(c 2 | cut -c1-7)" -- STUB_FETCH_RC=1
+[[ $rc -eq 1 && "$(called build)" -eq 0 ]] && ok "image fetch error: exit 1" || bad "rc=$rc out: $out"
+rel "$(c 2 | cut -c1-7)"
+[[ $rc -eq 1 ]] && grep -q 'still missing' <<<"$out" && ok "images still missing: exit 1" || bad "rc=$rc out: $out"
+rm -f "$tmp/data/ops/textfile/intermission_job_image_verify.prom"
+rel "$(c 2 | cut -c1-7)" -- STUB_FETCH_REFUSE_HANG=1 RECS_FETCH_TIMEOUT=2
+[[ $rc -eq 1 ]] && grep -q 'REFUSED' <<<"$out" && grep -q '{task="image_verify"} 1' "$tmp/data/ops/textfile/intermission_job_image_verify.prom" 2>/dev/null \
+  && ok "REFUSED, then the time runs out in the cleanup: still a refusal" || bad "rc=$rc out: $out"
+rel "$(c 2 | cut -c1-7)" -- RECS_UP_TIMEOUT=5min
+[[ $rc -eq 1 && "$(called fetch)" -eq 0 ]] && ok "a bad time limit: refused before anything runs" || bad "rc=$rc out: $out"
 rel "$(c 2 | cut -c1-7)" -- STUB_FETCH_RC=3
 [[ $rc -eq 1 && "$(called build)" -eq 0 ]] && ok "images REFUSED: exit 1, never retried as temporary" || bad "rc=$rc out: $out"
 rel "$(c 2 | cut -c1-7)" "$(c 3)" -- STUB_FETCH_HANG=1 RECS_FETCH_TIMEOUT=1
@@ -216,7 +243,7 @@ runs 4 "${green[@]}"
 
 git -C "$tmp/repo" rev-parse -q --verify "1234abc^{commit}" >/dev/null && bad "fixture: 1234abc is a real commit" || ok "fixture: 1234abc is unknown"
 rel "1234abc"
-[[ $rc -ne 0 && "$(called fetch)" -eq 0 ]] && ok "unknown running TAG: refused before fetching" || bad "rc=$rc log: $(tr '\n' '|' < "$tmp/log")"
+[[ $rc -eq 1 && "$(called fetch)" -eq 0 ]] && ok "unknown running TAG: refused before fetching" || bad "rc=$rc log: $(tr '\n' '|' < "$tmp/log")"
 grep -q "is not a commit in this repository" <<<"$out" && ok "reason logged" || bad "out: $out"
 
 # The .env.example placeholder (lib.sh TAG_PLACEHOLDER) means nothing is deployed yet: a first

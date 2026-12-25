@@ -48,7 +48,7 @@ Dependabot security updates, not only promotions.
 - Already there: with no SHA it deploys the newest commit on `main` whose `ci.yml` and
   `release.yml` passed (GitHub's public API, no token), from verified registry images only, and
   refuses to go back to an older version.
-- Exit 75 means a temporary failure that changed nothing; any other non-zero code needs a person.
+- Exit 75 means a failure that changed nothing and is probably temporary; any other non-zero code needs a person.
 - The steps that could hang have their own time limits. `timeout` around the whole script, as this
   plan first proposed, could kill it between the switch and the smoke test, with no rollback.
 - Runbook: `deploy/runbooks/deploy.md`, "Exit codes".
@@ -58,12 +58,14 @@ Dependabot security updates, not only promotions.
 A systemd timer (for example every 10 minutes) runs `deploy/auto-release.sh` as the deploy user:
 
 1. Skip if `data/ops/auto-release.paused` exists.
-2. Skip if the newest green commit on `main` is already running (`release.sh` would re-check it,
-   smoke test included, on every tick).
+2. Skip unless the newest green commit on `main` is newer than the running one. If it is the
+   running one, `release.sh` would re-check it, smoke test included, on every tick. If it is older
+   (CI is being re-run on the running commit), `release.sh` would refuse, and that must not pause.
 3. Run `deploy/release.sh` with no SHA.
    - Exit 0: record `job_status release 0`.
-   - Exit 75: try again at the next tick. If it keeps failing for hours, alert: a host that can
-     never reach GitHub must not look like one with nothing to deploy.
+   - Exit 75: try again at the next tick. If it keeps failing for hours, alert (required
+     before the timer is enabled): not every lasting cause can be told from a temporary one, and
+     a host kept from reaching GitHub must not look like one with nothing to deploy.
    - Anything else: create the pause file with the reason and record `job_status release 1`.
 - The systemd unit's own time limit must be longer than all of `release.sh`'s limits together,
   rollback included, for the reason in 2a.

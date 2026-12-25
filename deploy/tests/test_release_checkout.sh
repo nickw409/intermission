@@ -20,6 +20,8 @@
 #   - untracked files in the checkout survive a deploy
 #   - an artifact the new recs-model refuses (3), no CURRENT (4), or a check that hangs: exit 1,
 #     nothing changed; only a refusal records artifact_check 1; a hung check's container is removed
+#   - Docker calls that hang after the switch (ps, logs) do not hold up the rollback; a hung
+#     monitoring `up` leaves the release in place
 #   - a `compose up` or a smoke test that hangs is stopped and rolled back, never left half-done
 #   - a release that succeeds refreshes a running monitoring profile (after caddy, api and model);
 #     one that fails, or with monitoring not running, does not; a failed refresh exits non-zero
@@ -107,6 +109,10 @@ case "$1 ${2:-}" in
 esac
 [[ "$1" == compose ]] || exit 0
 a=" $* "
+# STUB_HANG: the call that hangs (help, check, "up TAG", "smoke TAG", "ps TAG", logs, monitoring).
+case "${STUB_HANG:-}|$a" in
+  "help|"*" model-check --help "* | "logs|"*" logs "* | "ps $(tag)|"*" ps -q "* | "monitoring|"*" --profile monitoring up "*) sleep 8 ;;
+esac
 case "$a" in
   *" ps "*" --services "*)
     [[ -n "${STUB_MON:-}" && "$a" == *" --profile monitoring "* ]] && printf '%s\n' prometheus alertmanager
@@ -418,9 +424,9 @@ grep -q 'intermission_job_last_status{task="monitoring_reload"} 0' "$tmp/data/op
 
 echo "== the artifact check stops the release: exit 1, nothing changed"
 prom="$tmp/data/ops/textfile/intermission_job_artifact_check.prom"
-for how in 3 4 hang; do
+for how in 3 4 help check; do
   host
-  if [[ $how == hang ]]; then rel "$B" -- STUB_HANG=check RECS_CHECK_TIMEOUT=1
+  if [[ $how == help || $how == check ]]; then rel "$B" -- STUB_HANG="$how" RECS_CHECK_TIMEOUT=3
   else rel "$B" -- STUB_CHECK_RC="$how"; fi
   [[ $rc -eq 1 ]] && ok "$how: exit 1" || bad "$how: exit $rc: $out"
   [[ "$(head_)" == "$A" && "$(tag_)" == "$a" ]] && ! grep -q '^up ' "$tmp/log" && ok "$how: nothing changed" || bad "$how: head=$(head_) TAG=$(tag_) log: $(cat "$tmp/log")"
@@ -429,9 +435,10 @@ for how in 3 4 hang; do
   else
     [[ ! -e "$prom" ]] && ok "$how: no artifact_check recorded" || bad "$how: $(cat "$prom")"
   fi
+  [[ $how == help || $how == check ]] || continue
+  name="$(sed -n 's/.* --name \([^ ]*\) model-check\( --help\)\{0,1\}$/\1/p' "$tmp/log.docker" | tail -n 1)"
+  [[ -n "$name" ]] && grep -qx "rm -f $name" "$tmp/log.docker" && ok "$how hangs: its container is removed" || bad "docker: $(cat "$tmp/log.docker")"
 done
-name="$(sed -n 's/.* --name \([^ ]*\) model-check$/\1/p' "$tmp/log.docker" | tail -n 1)"
-[[ -n "$name" ]] && grep -qx "rm -f $name" "$tmp/log.docker" && ok "hang: its container is removed" || bad "docker: $(cat "$tmp/log.docker")"
 
 echo "== a step that hangs after the switch is stopped and rolled back"
 for how in up smoke; do
@@ -440,6 +447,16 @@ for how in up smoke; do
   [[ $rc -eq 1 && "$(head_)" == "$A" && "$(tag_)" == "$a" ]] && ok "$how: back at A, exit 1" || bad "$how: rc=$rc head=$(head_) TAG=$(tag_): $out"
   grep -q "rolled back to $a" <<<"$out" && ok "$how: rollback logged" || bad "$how: out: $out"
 done
+host
+rel "$B" -- STUB_HANG="ps $b" RECS_QUICK_TIMEOUT=2
+[[ $rc -eq 1 && "$(head_)" == "$A" && "$(tag_)" == "$a" ]] && ok "docker ps hangs: back at A" || bad "ps: rc=$rc TAG=$(tag_): $out"
+host
+s=$SECONDS
+rel "$B" -- STUB_HANG=logs STUB_SMOKE_FAIL="$b" RECS_QUICK_TIMEOUT=2
+[[ $rc -eq 1 && "$(tag_)" == "$a" && $((SECONDS - s)) -lt 8 ]] && ok "docker logs hangs: does not hold up the rollback" || bad "logs: rc=$rc TAG=$(tag_) $((SECONDS - s)) s: $out"
+host
+rel "$B" -- STUB_MON=1 STUB_HANG=monitoring RECS_UP_TIMEOUT=2
+[[ $rc -eq 1 && "$(tag_)" == "$b" ]] && grep -q 'monitoring up -d failed' <<<"$out" && ok "monitoring up hangs: stopped, the release stays" || bad "monitoring: rc=$rc TAG=$(tag_): $out"
 
 echo "== untracked files survive"
 host

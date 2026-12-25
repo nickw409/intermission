@@ -19,8 +19,9 @@
 #
 # Exit codes:
 #   0   deployed (or re-checked)
-#   75  temporary: nothing changed, and trying again later may work (GitHub or the registry cannot
-#       be reached or took too long, or another operation holds the lock)
+#   75  probably temporary: nothing changed, and trying again later may work. Another operation holds
+#       the lock, or the image fetch took too long; with no SHA also: GitHub or the registry cannot
+#       be reached (with one, a commit or image set it cannot get is exit 1)
 #   other (1 unless a command failed unexpectedly): needs a person. Refused before any change, or
 #       failed after it (rolled back, or not: the log says), or deployed with monitoring not refreshed
 #
@@ -45,9 +46,11 @@ case "${1:-}" in
 esac
 [[ $# -le 1 ]] || die "usage: deploy/release.sh [--no-rollback] [<sha>] | --list"
 
+require_limits
 require_env_file
 require_clean_checkout
 command -v curl >/dev/null || die "curl is required"
+command -v python3 >/dev/null || die "python3 is required"
 require_data_dirs db exports posters reports artifacts
 
 # One operation at a time (shared with backup, nightly and restore-drill). A deploy waits at
@@ -132,9 +135,11 @@ deploy() {
   RECS_COMPOSE_LIMIT="${RECS_UP_TIMEOUT:-300}" compose up -d caddy api model \
     || { log "docker compose up failed (or took more than ${RECS_UP_TIMEOUT:-300} s)"; return 1; }
   # Every service must now run the new image (guards against a half-applied `up`).
-  local svc img
+  local svc cid img
   for svc in caddy api model; do
-    img="$(docker inspect --format '{{.Config.Image}}' "$(compose ps -q "$svc")" 2>/dev/null)" || img=""
+    cid="$(RECS_COMPOSE_LIMIT="$QUICK_LIMIT" compose ps -q "$svc")" || cid=""
+    [[ -n "$cid" ]] || { log "$svc has no container, or docker did not answer"; return 1; }
+    img="$(limit "$QUICK_LIMIT" docker inspect --format '{{.Config.Image}}' "$cid" 2>/dev/null)" || img=""
     [[ "$img" == *":$t" ]] || { log "$svc is running '${img:-nothing}', expected tag $t"; return 1; }
   done
   local origin port
@@ -183,7 +188,7 @@ if deploy "$tag" "$new_commit"; then
 fi
 
 log "release $tag FAILED"
-compose logs --no-color --tail 50 api model caddy >&2 || true
+RECS_COMPOSE_LIMIT="$QUICK_LIMIT" compose logs --no-color --tail 50 api model caddy >&2 || true
 if [[ $rollback -eq 1 && -n "$previous" && "$previous" != "$tag" ]] && images_present "$previous" \
    && { [[ -n "$prev_commit" ]] || ! checkout_managed; }; then
   log "rolling back to $previous"

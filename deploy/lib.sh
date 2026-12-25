@@ -20,23 +20,36 @@ TAG_PLACEHOLDER=0000000
 
 log() { printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >&2; }
 die() { log "ERROR: $*"; exit 1; }
-# die_temporary: like die, for a failure that changed nothing and may pass by itself (GitHub or the
-# registry unreachable, another operation holding the lock): exit 75, sysexits.h's EX_TEMPFAIL.
-# An unattended caller may simply try again later; exit 1 needs a person.
+# die_temporary: like die, for a failure that changed nothing and will probably pass by itself (GitHub
+# or the registry unreachable, another operation holding the lock): exit 75, sysexits.h's
+# EX_TEMPFAIL. An unattended caller may try again later, but must alert if that goes on for hours: not
+# every lasting cause can be told apart. Exit 1 needs a person.
 die_temporary() { log "ERROR (temporary): $*"; exit 75; }
 
 # limit SECONDS CMD [ARG...]: run an external command (not a shell function) for at most SECONDS,
 # then stop it and what it started (TERM, KILL 10 s later). Exit status: CMD's, or 124 (137 if it
 # took the KILL) past the limit. From a terminal, --foreground keeps Ctrl-C working; then only CMD
-# itself is signalled.
+# itself is signalled. CMD does not inherit the lock's descriptor (acquire_lock): whatever outlives
+# the limit must not keep the lock.
 limit() {
   local seconds="$1" opts=(--kill-after=10)
   shift
   [[ ! -t 0 ]] || opts+=(--foreground)
-  timeout "${opts[@]}" "$seconds" "$@"
+  timeout "${opts[@]}" "$seconds" "$@" 9>&-
 }
 # timed_out STATUS: whether limit's exit status means the time ran out.
 timed_out() { [[ "$1" == 124 || "$1" == 137 ]]; }
+# The limit for calls that normally answer at once (docker ps, inspect, logs, rm; git fetch): long
+# enough for a busy Pi, short enough that a stuck Docker daemon cannot hold up a rollback for long.
+QUICK_LIMIT="${RECS_QUICK_TIMEOUT:-120}"
+# require_limits: every time limit set in the environment is a whole number of seconds above 0.
+# release.sh asks first: `timeout` would refuse a bad one only after the switch, rollback included.
+require_limits() {
+  local v
+  for v in RECS_QUICK_TIMEOUT RECS_FETCH_TIMEOUT RECS_CHECK_TIMEOUT RECS_UP_TIMEOUT RECS_SMOKE_TIMEOUT; do
+    [[ -z "${!v:-}" || "${!v}" =~ ^[1-9][0-9]*$ ]] || die "$v must be a whole number of seconds above 0, not '${!v}'"
+  done
+}
 
 # docker_denied OUTPUT: OUTPUT is Docker's "permission denied" error for the daemon socket (this
 # user is neither root nor in the docker group), as opposed to any other Docker or registry error.
@@ -143,10 +156,12 @@ require_env_file() {
 # then fails (temporary, exit 75) naming the holder. Scripts started by a holder (nightly ->
 # backup.sh) inherit it.
 acquire_lock() {
-  local name="$1" wait="${2:-3600}" lock="${RECS_LOCK_FILE:-$DEPLOY_DIR/ops.lock}"
+  local name="$1" wait="${2:-3600}" lock="${RECS_LOCK_FILE:-$DEPLOY_DIR/ops.lock}" rc=0
   [[ -n "${INTERMISSION_LOCK_HELD:-}" ]] && return 0
   exec 9<>"$lock"
-  if ! flock -w "$wait" 9; then
+  flock -w "$wait" 9 || rc=$?
+  ((rc <= 1)) || die "$name: flock failed (exit $rc)"  # 1: the wait ran out; others: a real error
+  if ((rc)); then
     die_temporary "$name: another deploy operation is running ($(cat "$lock" 2>/dev/null || echo unknown)); waited ${wait}s"
   fi
   printf '%s pid %s since %s\n' "$name" "$$" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$lock"
@@ -222,9 +237,18 @@ checkout_managed() { [[ "${RECS_RELEASE_CHECKOUT:-on}" != off ]]; }
 # run by the checkout that brings it in) and without replace refs (a full id means that commit).
 git_repo() { GIT_NO_REPLACE_OBJECTS=1 git -c core.hooksPath=/dev/null -C "$REPO_DIR" "$@"; }
 
-# git_fetch: update origin's refs, giving up after 2 minutes (a stalled connection has no limit
-# of its own, and release.sh holds ops.lock meanwhile).
-git_fetch() { limit 120 git -c core.hooksPath=/dev/null -C "$REPO_DIR" fetch --quiet origin; }
+# git_fetch: update origin's refs, within QUICK_LIMIT (a stalled connection has no limit of its own,
+# and release.sh holds ops.lock meanwhile). Exit 1: failed, probably the network. 2: a local
+# problem that will not pass by itself (disk full, permissions, a leftover lock file).
+git_fetch() {
+  local out
+  out="$(LC_ALL=C limit "$QUICK_LIMIT" git -c core.hooksPath=/dev/null -C "$REPO_DIR" fetch --quiet origin 2>&1)" && return 0
+  printf '%s\n' "$out" >&2
+  if grep -Eqi 'no space left|permission denied|insufficient permission|unable to create|cannot lock ref' <<<"$out"; then
+    return 2
+  fi
+  return 1
+}
 
 # checkout_conflicts GIT DIR FROM TO: print what of work tree DIR checking out commit TO over
 # commit FROM would replace or delete although FROM does not track it, or that git status does
@@ -320,7 +344,7 @@ checkout_commit() {
 images_present() {
   local tag="$1" name
   for name in "${IMAGES[@]}"; do
-    docker image inspect "intermission-$name:$tag" >/dev/null 2>&1 || return 1
+    limit "$QUICK_LIMIT" docker image inspect "intermission-$name:$tag" >/dev/null 2>&1 || return 1
   done
 }
 
@@ -336,7 +360,7 @@ GATE_WORKFLOWS=".github/workflows/ci.yml .github/workflows/release.yml"
 # commit_green SHA: whether the latest push-triggered run on main of every GATE_WORKFLOWS
 # workflow for SHA completed successfully. GitHub's public Actions API, no credentials (60
 # requests an hour per IP; one per call). Exit 0: green. 1: not (reason logged). 2: the API could
-# not be asked or answered something unreadable.
+# not be asked or answered something unreadable. 3: too many runs to decide (will not pass by itself).
 commit_green() {
   local sha="$1" json reason rc=0
   json="$(curl -fsS --max-time 15 -H 'Accept: application/vnd.github+json' \
@@ -353,7 +377,7 @@ try:
 except Exception as e:
     print("unreadable API response: %s" % clean(e)); sys.exit(2)
 if d.get("total_count", len(runs)) > len(runs):
-    print("more workflow runs than one page"); sys.exit(2)  # cannot decide: stop, never skip back
+    print("more workflow runs than one page"); sys.exit(3)  # cannot decide: stop, never skip back
 problems = []
 for path in gates:
     mine = [r for r in runs if r.get("path") == path and r.get("head_sha") == sha
@@ -371,7 +395,7 @@ if problems:
 ' "$sha" "$GATE_WORKFLOWS" <<<"$json")" || rc=$?
   case "$rc" in
     0) return 0 ;;
-    1) log "${sha:0:7}: $reason"; return 1 ;;
+    1 | 3) log "${sha:0:7}: $reason"; return "$rc" ;;
     *) log "${sha:0:7}: $reason"; return 2 ;;
   esac
 }
@@ -380,8 +404,10 @@ if problems:
 # that commit_green accepts, looking back at most 20 commits. Dies if none qualifies, or if the
 # API cannot be asked: it never falls back to an older commit because of an API failure.
 latest_green_main() {
-  local sha rc shas
-  git_fetch || die_temporary "git fetch failed"
+  local sha rc=0 shas
+  git_fetch || rc=$?
+  ((rc != 2)) || die "git fetch failed, and not because of the network (above)"
+  ((rc == 0)) || die_temporary "git fetch failed"
   shas="$(git_repo rev-list --first-parent --max-count=20 refs/remotes/origin/main)" \
     || die "cannot list commits on origin/main"
   for sha in $shas; do
@@ -390,6 +416,7 @@ latest_green_main() {
     case "$rc" in
       0) printf '%s\n' "$sha"; return 0 ;;
       1) ;;
+      3) die "cannot tell from GitHub's answer whether ${sha:0:7} passed CI; deploy a SHA explicitly" ;;
       *) die_temporary "cannot check CI status on GitHub; deploy a SHA explicitly or retry later" ;;
     esac
   done
@@ -437,16 +464,20 @@ require_build_network() {
 # must come from the registry and pass verification. An image that is published but fails
 # verification stops the release: that is a security event, not a missing build. Logs which path
 # it took. Dies if images are still missing. The fetch may take RECS_FETCH_TIMEOUT seconds (default
-# 1800: the whole set over a home connection); past that it stops, with no local build.
+# 1800: the whole set over a home connection); past that it stops, with no local build. A refusal
+# counts even if the time runs out while fetch-images.sh cleans up after it: it leaves a mark first.
 obtain_images() {
-  local tag rc=0 verified_only=0
+  local tag rc=0 verified_only=0 refused
   [[ "${2:-}" == --verified-only ]] && verified_only=1
   tag="$(short_sha "$1")"
   if images_present "$tag"; then
     log "images for $tag: already present locally"
     return 0
   fi
-  limit "${RECS_FETCH_TIMEOUT:-1800}" "$DEPLOY_DIR/fetch-images.sh" "$1" || rc=$?
+  refused="$(mktemp)"
+  INTERMISSION_REFUSED_FILE="$refused" limit "${RECS_FETCH_TIMEOUT:-1800}" "$DEPLOY_DIR/fetch-images.sh" "$1" || rc=$?
+  [[ ! -s "$refused" ]] || rc=3
+  rm -f "$refused"
   ! timed_out "$rc" || die_temporary "images for $tag: fetching them took more than ${RECS_FETCH_TIMEOUT:-1800} s; nothing deployed"
   case "$rc" in
     0) job_status image_verify 0
@@ -495,7 +526,7 @@ rule_file_alerts() {
 # data is in a named volume, which rm keeps), or prints something that is not an id.
 monitoring_id() {
   local ids
-  ids="$(compose --profile monitoring ps -a -q "$1")" || { log "docker compose ps -q $1 failed"; return 1; }
+  ids="$(RECS_COMPOSE_LIMIT="$QUICK_LIMIT" compose --profile monitoring ps -a -q "$1")" || { log "docker compose ps -q $1 failed"; return 1; }
   if [[ "$ids" == *$'\n'* ]]; then
     log "more than one $1 container: $(tr '\n' ' ' <<<"$ids" | tr -cd '0-9a-f '); remove them with \`docker compose --profile monitoring rm -sf $1\`, then run \`docker compose --profile monitoring up -d\`"
     return 1
@@ -512,7 +543,8 @@ monitoring_id() {
 # come from it.
 container_addr() {
   local line status project rest kv want addr="" found=0
-  line="$(docker inspect --type container \
+  # shellcheck disable=SC2016  # a Go template, not shell variables
+  line="$(limit "$QUICK_LIMIT" docker inspect --type container \
     -f '{{.State.Status}} {{index .Config.Labels "com.docker.compose.project"}}{{range $k, $v := .NetworkSettings.Networks}} {{$k}}={{$v.IPAddress}}{{end}}' "$1" 2>/dev/null)" \
     || { echo "cannot be inspected (gone?)"; return 1; }
   read -r status project rest <<<"$line"
@@ -548,7 +580,7 @@ refresh_monitoring() {
   local wait="${RECS_MONITORING_WAIT:-180}" present want got diff deadline
   local old_prom old_am prom_id am_id prom_addr am_addr
   [[ "$wait" =~ ^[0-9]+$ ]] || { log "RECS_MONITORING_WAIT must be a number of seconds, not '$wait'"; return 1; }
-  present="$(compose --profile monitoring ps --status running --status restarting --services)" \
+  present="$(RECS_COMPOSE_LIMIT="$QUICK_LIMIT" compose --profile monitoring ps --status running --status restarting --services)" \
     || { log "docker compose --profile monitoring ps failed: monitoring not refreshed"; return 1; }
   if [[ " $(tr '\n' ' ' <<<"$present") " != *" prometheus "* ]]; then
     log "the monitoring profile is not running: not refreshed"
@@ -559,8 +591,8 @@ refresh_monitoring() {
     return 1
   fi
   log "recreating Prometheus and Alertmanager with this commit's config and rules"
-  RECS_COMPOSE_LIMIT=600 compose --profile monitoring up -d || { log "docker compose --profile monitoring up -d failed"; return 1; }
-  RECS_COMPOSE_LIMIT=600 compose --profile monitoring up -d --force-recreate --no-deps prometheus alertmanager \
+  RECS_COMPOSE_LIMIT="${RECS_UP_TIMEOUT:-600}" compose --profile monitoring up -d || { log "docker compose --profile monitoring up -d failed"; return 1; }
+  RECS_COMPOSE_LIMIT="${RECS_UP_TIMEOUT:-600}" compose --profile monitoring up -d --force-recreate --no-deps prometheus alertmanager \
     || { log "recreating Prometheus and Alertmanager failed"; return 1; }
   if ! prom_id="$(monitoring_id prometheus)" || ! am_id="$(monitoring_id alertmanager)" \
     || [[ -z "$prom_id" || -z "$am_id" ]]; then
@@ -628,7 +660,7 @@ check_artifact() {
   local help rc=0 seconds="${RECS_CHECK_TIMEOUT:-120}" name="intermission-model-check-$$"
   help="$(TAG="$1" RECS_COMPOSE_LIMIT="$seconds" compose run --rm --no-deps --pull never -T --name "$name" model-check --help 2>&1)" || rc=$?
   if ((rc)); then
-    ! timed_out "$rc" || docker rm -f "$name" >/dev/null 2>&1 || true
+    ! timed_out "$rc" || limit "$QUICK_LIMIT" docker rm -f "$name" >/dev/null 2>&1 || true
     log "ERROR: could not start recs-model:$1 to check the artifact:"
     printf '%s\n' "$help" >&2
     return 2
@@ -640,7 +672,7 @@ check_artifact() {
   TAG="$1" RECS_COMPOSE_LIMIT="$seconds" compose run --rm --no-deps --pull never -T --name "$name" model-check || rc=$?
   if timed_out "$rc"; then
     log "ERROR: recs-model:$1 --check was stopped after $seconds s, or killed (exit $rc; 137 can also mean out of memory)"
-    docker rm -f "$name" >/dev/null 2>&1 || true
+    limit "$QUICK_LIMIT" docker rm -f "$name" >/dev/null 2>&1 || true
   fi
   return "$rc"
 }
