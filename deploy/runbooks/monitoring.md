@@ -98,17 +98,23 @@ The steps below are what it does, for reference and for fixing a step by hand.
    ```bash
    sudo -u deploy -H docker compose -f deploy/compose.yaml --profile dashboards rm -sf grafana
    ```
-   `release.sh` restarts only caddy, api and model: after a deploy that changes monitoring
-   files, run the `up -d` above again, then recreate Prometheus. It reads its config and rules
-   only when it starts, and a checkout replaces those files, so a running one keeps the old
-   ones. Check that it has them:
+   Prometheus and Alertmanager read their config and rules only when they start, and a
+   checkout replaces those files, so a running one keeps the old ones. `release.sh` brings a
+   running monitoring profile up to the deployed commit by itself (`deploy.md`, step 10) and
+   says so, or exits non-zero. By hand (after a release that reported a failure there, or one
+   from before step 10 existed), run the `up -d` above again, then recreate Prometheus and
+   Alertmanager and check that they have the commit's files:
    ```bash
-   sudo -u deploy -H docker compose -f deploy/compose.yaml --profile monitoring up -d --force-recreate prometheus
+   sudo -u deploy -H docker compose -f deploy/compose.yaml --profile monitoring up -d --force-recreate --no-deps prometheus alertmanager
+   curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:9093/-/ready
    curl -s http://127.0.0.1:9090/api/v1/targets | grep -o '"scrapePool":"[a-z-]*"\|"health":"[a-z]*"' | paste - -
    curl -s http://127.0.0.1:9090/api/v1/rules | grep -o '"name":"Firewall[A-Za-z]*"' | sort -u
    ```
-   Every job should show `"health":"up"`, `host-firewall` among them, and the second line
-   should list the five `Firewall*` alerts.
+   The first line should print `200` (Alertmanager is ready), every job should show
+   `"health":"up"`, `host-firewall` among them, and the last line should list the five
+   `Firewall*` alerts. A running Grafana keeps its old `grafana-datasource.yml` the same way:
+   recreate it too (`--profile dashboards up -d --force-recreate grafana`) after a commit that
+   changes it.
 7. **Check it** (the acceptance test):
    - Within 5 minutes Healthchecks shows the check as **up**.
    - Send a test alert. Your phone shows "Intermission firing: RunbookTest" within a minute,

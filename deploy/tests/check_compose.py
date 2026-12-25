@@ -372,6 +372,31 @@ def check_firewall_scrape():
                       f"want {FIREWALL_METRICS_DIR} (the path compose mounts)")
 
 
+def check_alert_rule_format():
+    """Every alerting rule in deploy/alerts/*.yml is written `- alert: Name` on a line of its own,
+    with a plain name: release.sh (lib.sh rule_file_alerts) reads the names that way to check
+    that Prometheus runs this commit's rules, so a rule written another way would make every
+    release report monitoring as stale."""
+    plain = re.compile(r"^\s*-\s+alert:\s+[A-Za-z_][A-Za-z0-9_]*\s*$")
+    key = re.compile(r"^\s*(-\s*)?['\"]?alert['\"]?\s*:")
+    alerts_dir = os.path.join(DEPLOY, "alerts")
+    found = 0
+    for name in sorted(os.listdir(alerts_dir)):
+        if not name.endswith(".yml"):
+            continue
+        with open(os.path.join(alerts_dir, name)) as f:
+            for n, line in enumerate(f, 1):
+                if key.match(line):
+                    found += 1
+                    if not plain.match(line.rstrip("\n")):
+                        errors.append(f"[alerts/{name}:{n}] write alerting rules as `- alert: Name` "
+                                      f"(a plain name, nothing else on the line): {line.strip()}")
+                elif re.search(r"[{,]\s*['\"]?alert['\"]?\s*:", line) and not line.lstrip().startswith("#"):
+                    errors.append(f"[alerts/{name}:{n}] flow-style alerting rule: write it as `- alert: Name`")
+    if found == 0:
+        errors.append("[alerts] no alerting rules found in deploy/alerts/*.yml")
+
+
 def main():
     configs = {}
     for variant, (overlays, profiles) in VARIANTS.items():
@@ -406,6 +431,7 @@ def main():
 
     check_dev_isolated(configs["all-profiles"], configs["dev"])
     check_firewall_scrape()
+    check_alert_rule_format()
 
     if errors:
         print("\nFAIL", file=sys.stderr)

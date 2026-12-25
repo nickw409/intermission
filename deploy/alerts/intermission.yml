@@ -58,9 +58,11 @@ groups:
         annotations:
           summary: /api/recommend p99 latency above 250 ms (10-minute window)
 
-      # Any scheduled job whose last run failed: the nightly steps and the monthly restore drill.
+      # Any scheduled job whose last run failed: the nightly steps and the monthly restore drill,
+      # plus release.sh's monitoring refresh (monitoring_reload: the monitoring profile may still
+      # run an older commit's config and rules).
       - alert: JobFailed
-        expr: max by (task) (intermission_job_last_status{task=~"export|retrain|backup|restore_drill"}) != 0
+        expr: max by (task) (intermission_job_last_status{task=~"export|retrain|backup|restore_drill|monitoring_reload"}) != 0
         labels: { severity: warn }
         annotations:
           summary: '{{ $labels.task }} failed on its last run'

@@ -13,8 +13,9 @@
 # loads the current model artifact (stop, changing nothing, if not: a retrain is needed), check out
 # the commit (detached: compose.yaml, the Caddyfile and the alert rules are read from the working
 # tree, so they must be the commit's), set TAG=<sha> in deploy/.env, `docker compose up -d`, wait for /healthz, run deploy/smoke.sh, then record the
-# SHA in deploy/history (last 5 kept). Safe to re-run: deploying the running SHA again just
-# re-checks it. Exits non-zero on any failure.
+# SHA in deploy/history (last 5 kept). If the monitoring profile runs, recreate Prometheus and
+# Alertmanager so they run the commit's files too (lib.sh refresh_monitoring). Safe to re-run:
+# deploying the running SHA again just re-checks it. Exits non-zero on any failure.
 # shellcheck source=lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 # From an account outside the docker group, re-run this same command as the deploy user.
@@ -139,6 +140,11 @@ if deploy "$tag" "$new_commit"; then
   } | tail -n 5 > "$HISTORY.tmp"
   mv -f "$HISTORY.tmp" "$HISTORY"
   log "release $tag OK (previous: ${previous:-none})"
+  # Monitoring reads its config and rules only when it starts: bring it in line with this commit.
+  # A failure leaves the release in place (the site is fine) but exits non-zero.
+  monitoring_rc=0
+  refresh_monitoring || monitoring_rc=1
+  job_status monitoring_reload "$monitoring_rc"
   # A successful release supersedes any earlier one the preflight blocked (RetrainRequired).
   job_status artifact_check 0
   # The artifact loads, but was it trained by different training code? Then the site serves a
@@ -155,6 +161,10 @@ if deploy "$tag" "$new_commit"; then
       1) job_status artifact_freshness 0 ;;
       *) log "NOTE: cannot tell whether artifact $artifact_version matches $tag (trained at '$artifact_sha', not a single commit in this repository)" ;;
     esac
+  fi
+  if ((monitoring_rc)); then
+    log "release $tag is deployed, but the monitoring profile does not run its files (above): recreate Prometheus and Alertmanager by hand (deploy/runbooks/monitoring.md, step 6)"
+    exit 1
   fi
   exit 0
 fi
