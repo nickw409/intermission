@@ -13,7 +13,11 @@ Runs `docker compose config --format json` for each stack variant and checks:
     recs-model has no network; read-only mounts stay read-only; node-exporter is on internal
     networks only and never mounts the host root; the host firewall's status has its own
     exporter (firewall-exporter), which mounts only the directory deploy/firewall.sh writes,
-    read-only, and which Prometheus scrapes as its own job (deploy/monitoring/prometheus.yml).
+    read-only, and which Prometheus scrapes as its own job (deploy/monitoring/prometheus.yml);
+    every image is either one of the project's own (intermission-<name>:${TAG}, <name> from
+    lib.sh IMAGES) or pinned by digest (@sha256:<64 hex>); every bind of a path in the repository
+    checkout (outside data/) uses the long syntax with create_host_path: false, so a missing file
+    is an error instead of a root-owned directory Docker creates in the checkout.
   * dev overlay: its own project name (intermission-dev), no published port and no writable
     data path shared with production.
 
@@ -48,6 +52,29 @@ def firewall_metrics_dir_in_script():
 
 
 ENV_EXAMPLE = os.path.join(DEPLOY, ".env.example")
+REPO = os.path.dirname(DEPLOY)
+# The gitignored data tree (RECS_DATA_DIR and RECS_DEV_DATA_DIR default to it in .env.example):
+# deploy/init-data.sh creates its directories, so its binds are not checkout paths.
+DATA_TREE = os.path.join(REPO, "data")
+
+# TAG is set to this when rendering, overriding .env.example: the project's own images must take
+# their tag from ${TAG}, so one written with a fixed tag (or none) does not match and needs a
+# digest pin like any third-party image.
+TAG_SENTINEL = "tag-from-env"
+# A third-party image: [registry/]repository[:tag]@sha256:<64 hex>, nothing after the digest.
+DIGEST_PINNED = re.compile(r"^[a-z0-9]+(?:[._/:-][a-z0-9]+)*(?::[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?"
+                           r"@sha256:[0-9a-f]{64}$")
+
+
+def own_image_names():
+    """The project's images, from lib.sh IMAGES (what build.sh builds, fetch-images.sh verifies
+    and check_images.sh inspects): intermission-<name>:${TAG}, built here or verified from GHCR."""
+    with open(os.path.join(DEPLOY, "lib.sh")) as f:
+        for line in f:
+            m = re.match(r"^IMAGES=\(([a-z ]+)\)$", line.strip())
+            if m:
+                return {f"intermission-{n}" for n in m.group(1).split()}
+    return set()
 
 VARIANTS = {
     "default": ([], []),
@@ -90,7 +117,8 @@ def compose_config(overlays, profiles):
     for p in profiles:
         cmd += ["--profile", p]
     cmd += ["config", "--format", "json"]
-    out = subprocess.run(cmd, check=True, capture_output=True, text=True).stdout
+    env = dict(os.environ, TAG=TAG_SENTINEL)
+    out = subprocess.run(cmd, check=True, capture_output=True, text=True, env=env).stdout
     return json.loads(out)
 
 
@@ -165,6 +193,46 @@ def check_service(variant, name, svc, networks):
         targets = {v.get("target") for v in svc.get("volumes") or []}
         if "/run/recs" not in targets:
             fail(variant, f"{name}: model socket volume not mounted at /run/recs")
+
+
+def check_image_pins(variant, cfg, own):
+    """Issue #194: an image is one of ours (intermission-<name>:${TAG}, exactly) or is pinned by
+    digest. Anything else, a third-party image with only a tag, could change under the same name."""
+    if not own:
+        fail(variant, "no IMAGES=(...) line in deploy/lib.sh: cannot tell the project's images apart")
+    ours = {f"{n}:{TAG_SENTINEL}" for n in own}
+    for name, svc in cfg["services"].items():
+        img = svc.get("image")
+        if not img:
+            fail(variant, f"{name}: no image")
+        elif img in ours:
+            continue
+        elif not DIGEST_PINNED.match(img):
+            fail(variant, f"{name}: image {img!r} is not pinned by digest (@sha256:<64 hex>); only "
+                          f"intermission-<name>:${{TAG}} images may go without one")
+
+
+def check_checkout_binds(variant, cfg):
+    """Issue #195: a short-syntax bind (or a long one without `bind:`) of a missing host path makes
+    Docker create it, as a root-owned directory; inside the checkout that breaks the next git
+    checkout that brings the file back. Every bind of a checkout path (outside data/) sets
+    create_host_path: false, which `docker compose config` renders as a `bind` mapping without
+    create_host_path: true. A bind with no `bind` mapping at all is created like a short one."""
+    for name, svc in cfg["services"].items():
+        for v in svc.get("volumes") or []:
+            if v.get("type") != "bind":
+                continue
+            src = os.path.normpath(str(v.get("source", "")))
+            inside = os.path.commonpath([src, REPO]) == REPO if os.path.isabs(src) else True
+            in_data = os.path.isabs(src) and os.path.commonpath([src, DATA_TREE]) == DATA_TREE
+            if not inside or in_data:
+                continue
+            opts = v.get("bind")
+            if not isinstance(opts, dict) or opts.get("create_host_path", False) is not False:
+                fail(variant, f"{name}: bind {src} -> {v.get('target')} lets Docker create the path: "
+                              f"use the long syntax with bind: {{ create_host_path: false }}")
+            if not v.get("read_only"):
+                fail(variant, f"{name}: checkout path {src} must be mounted read-only")
 
 
 def bind_sources(cfg):
@@ -399,9 +467,12 @@ def check_alert_rule_format():
 
 def main():
     configs = {}
+    own = own_image_names()
     for variant, (overlays, profiles) in VARIANTS.items():
         cfg = compose_config(overlays, profiles)
         services = cfg["services"]
+        check_image_pins(variant, cfg, own)
+        check_checkout_binds(variant, cfg)
         for name, svc in services.items():
             check_service(variant, name, svc, cfg.get("networks") or {})
         for name, p in published(cfg):

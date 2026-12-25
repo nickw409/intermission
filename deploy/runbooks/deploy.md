@@ -239,6 +239,14 @@ release waits at most 2 minutes for it (`RELEASE_LOCK_WAIT`), then stops and nam
 
 Development uses a separate compose project (`intermission-dev`), port 127.0.0.1:8088 and data
 directory `data/dev/` (see `deploy/compose.dev.yaml`), so it never touches production.
+Run `npm --prefix web run build` before the first `up`: dev serves `web/dist` from the checkout,
+and caddy does not start without it.
+
+Config files mounted from the checkout (the Prometheus, Alertmanager and Grafana configs, the
+alert rules, dev's Caddyfile) use `create_host_path: false`. A container whose file is missing
+fails to start with "bind source path does not exist" instead of getting an empty root-owned
+directory in its place: restore the file (`git status`, `git checkout -- <path>`) and start it
+again.
 
 ### cosign's network
 

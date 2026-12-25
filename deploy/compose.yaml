@@ -13,6 +13,12 @@
 # capabilities dropped, no-new-privileges, memory and PID limits, rotated logs. The only port
 # published on the host is caddy's, on loopback (127.0.0.1:8080) for Tailscale Funnel.
 #
+# Images: the project's own are intermission-<name>:${TAG}; every other image is pinned by
+# digest (@sha256:...). Files and directories from the checkout are bound with the long syntax
+# and `bind: { create_host_path: false }`: if one is missing, the container fails to start
+# instead of Docker creating a root-owned directory in its place, which would break the next
+# `git checkout` that brings the file back. Both are checked by deploy/tests/check_compose.py.
+#
 # UIDs/GIDs (fixed; deploy/init-data.sh creates the host directories with matching owners):
 #   10000 recs group (model socket)   10001 recs-api / recs-backup   10002 recs-model
 #   10003 recs-train                  10004 caddy                      10005 alertmanager
@@ -190,8 +196,16 @@ services:
     ports:
       - "127.0.0.1:9090:9090"
     volumes:
-      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
-      - ./alerts:/etc/prometheus/alerts:ro
+      - type: bind
+        source: ./monitoring/prometheus.yml
+        target: /etc/prometheus/prometheus.yml
+        read_only: true
+        bind: { create_host_path: false }
+      - type: bind
+        source: ./alerts
+        target: /etc/prometheus/alerts
+        read_only: true
+        bind: { create_host_path: false }
       - prometheus-data:/prometheus
     # backend: scrape recs-api. metrics (internal): node-exporter, Alertmanager and Grafana.
     # monitoring: plain bridge, only so the loopback port can be published.
@@ -220,7 +234,11 @@ services:
     ports:
       - "127.0.0.1:9093:9093"
     volumes:
-      - ./monitoring/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - type: bind
+        source: ./monitoring/alertmanager.yml
+        target: /etc/alertmanager/alertmanager.yml
+        read_only: true
+        bind: { create_host_path: false }
       - ${RECS_DATA_DIR:-../data}/ops/alerting:/etc/alertmanager/secrets:ro
       - alertmanager-data:/alertmanager
     # Public resolvers, like recs-api: the host firewall keeps containers off the LAN's.
@@ -247,7 +265,11 @@ services:
     ports:
       - "127.0.0.1:3000:3000"
     volumes:
-      - ./monitoring/grafana-datasource.yml:/etc/grafana/provisioning/datasources/prometheus.yml:ro
+      - type: bind
+        source: ./monitoring/grafana-datasource.yml
+        target: /etc/grafana/provisioning/datasources/prometheus.yml
+        read_only: true
+        bind: { create_host_path: false }
       - grafana-data:/var/lib/grafana
     tmpfs:
       - /tmp:size=32m,mode=1777
