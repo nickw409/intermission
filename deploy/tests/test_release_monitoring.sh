@@ -27,7 +27,7 @@ ok() { echo "  ok: $*"; }
 bad() { echo "  FAIL: $*" >&2; fails=$((fails + 1)); }
 g() { git -c user.name=t -c user.email=t@t -c init.defaultBranch=main "$@"; }
 
-# ---- fixture: A, then B (alerts change), C (no monitoring change), D (prometheus.yml only),
+# ---- fixture: A, then B (alerts change, a second rules file), C (no monitoring change), D (prometheus.yml only),
 # E (an alert removed) ----
 g init -q "$tmp/repo"
 mkdir -p "$tmp/repo/deploy/alerts" "$tmp/repo/deploy/monitoring"
@@ -42,6 +42,7 @@ echo "# prometheus A" >"$tmp/repo/deploy/monitoring/prometheus.yml"
 echo "# compose" >"$tmp/repo/deploy/compose.yaml"
 A="$(commit A)"
 rules Watchdog SiteDown FirewallNotLoaded >"$tmp/repo/deploy/alerts/intermission.yml"
+rules HostDiskFull >"$tmp/repo/deploy/alerts/host.yml" # a second rules file: all *.yml count
 B="$(commit B)"
 echo "readme" >"$tmp/repo/README"
 C="$(commit C)"
@@ -53,10 +54,12 @@ E="$(commit E)"
 # ---- stubs ----
 # docker compose `ps ... --services`: with STUB_MON set (and --profile monitoring given), lists
 # the services in state STUB_PROM_STATE (default running) for prometheus; alertmanager is
-# running unless STUB_AM_DOWN is set. STUB_PS_FAIL makes ps fail. `up -d` fails when
-# STUB_UP_FAIL is set; one that recreates prometheus makes the stub Prometheus load the
-# checkout's alert names, unless STUB_STALE is set. curl: /api/v1/rules answers with the loaded
-# names (STUB_PROM_DOWN fails it); :9093/-/ready fails when STUB_AM_NOTREADY is set.
+# running unless STUB_AM_DOWN is set. STUB_PS_FAIL makes ps fail. STUB_UP_FAIL=all fails every
+# `up -d`, =plain only the one without --force-recreate, =recreate only that one; an `up -d`
+# that recreates prometheus makes the stub Prometheus load the checkout's alert names, unless
+# STUB_STALE is set. curl: /api/v1/rules answers with the loaded names (STUB_PROM_DOWN fails it;
+# STUB_LAG=N fails the first N calls, a Prometheus still starting); :9093/-/ready fails when
+# STUB_AM_NOTREADY is set.
 mkdir -p "$tmp/bin"
 cat >"$tmp/bin/docker" <<'EOF'
 #!/usr/bin/env bash
@@ -72,7 +75,11 @@ case "$a" in
     [[ -z "${STUB_AM_DOWN:-}" && "$a" == *" --status running "* ]] && echo alertmanager
     exit 0 ;;
   *" up -d"*)
-    [[ -z "${STUB_UP_FAIL:-}" ]] || exit 1
+    case "${STUB_UP_FAIL:-}" in
+      all) exit 1 ;;
+      plain) [[ "$a" == *" --force-recreate "* ]] || exit 1 ;;
+      recreate) [[ "$a" != *" --force-recreate "* ]] || exit 1 ;;
+    esac
     if [[ "$a" == *" --force-recreate "* && "$a" == *" prometheus "* && -z "${STUB_STALE:-}" ]]; then
       sed -n 's/^ *- alert: *//p' "$STUB_REPO"/deploy/alerts/*.yml > "$STUB_LOADED"
     fi ;;
@@ -87,6 +94,8 @@ case "$url" in
   *9093/-/ready) [[ -z "${STUB_AM_NOTREADY:-}" ]] || exit 22 ;;
   *9090/api/v1/rules*)
     [[ -z "${STUB_PROM_DOWN:-}" ]] || exit 7
+    calls=$(( $(cat "$STUB_LOADED.calls" 2>/dev/null || echo 0) + 1 )); echo "$calls" > "$STUB_LOADED.calls"
+    (( calls > ${STUB_LAG:-0} )) || exit 7
     printf '{"status":"success","data":{"groups":[{"name":"intermission","file":"/x.yml","rules":['
     sep=""
     while read -r n; do [[ -n $n ]] && printf '%s{"state":"inactive","name":"%s","query":"vector(1)"}' "$sep" "$n" && sep=","; done < "$STUB_LOADED"
@@ -105,12 +114,14 @@ refresh() {
 	git -C "$tmp/repo" checkout -q --detach "$to"
 	: >"$tmp/log"
 	if [[ -n $from ]]; then
-		git -C "$tmp/repo" show "$from:deploy/alerts/intermission.yml" | sed -n 's/^ *- alert: *//p' >"$tmp/loaded"
+		git -C "$tmp/repo" archive "$from" deploy/alerts | tar -xO | sed -n 's/^ *- alert: *//p' >"$tmp/loaded"
 	else
 		: >"$tmp/loaded"
 	fi
+	rm -f "$tmp/loaded.calls"
 	printf 'TAG=x\n' >"$tmp/env"
-	out="$(env PATH="$tmp/bin:$PATH" STUB_LOG="$tmp/log" STUB_REPO="$tmp/repo" STUB_LOADED="$tmp/loaded" \
+	# timeout: a refresh that ignores its deadline fails here instead of hanging the job
+	out="$(timeout 30 env PATH="$tmp/bin:$PATH" STUB_LOG="$tmp/log" STUB_REPO="$tmp/repo" STUB_LOADED="$tmp/loaded" \
 		RECS_ENV_FILE="$tmp/env" RECS_LOCK_FILE="$tmp/ops.lock" RECS_MONITORING_WAIT=2 "$@" \
 		bash -c "source '$tmp/repo/deploy/lib.sh'; refresh_monitoring || exit 1" 2>&1)" # as release.sh calls it: errexit off
 	rc=$?
@@ -150,7 +161,7 @@ refresh "$B" "$C" STUB_MON=1
 echo "== Prometheus missed an earlier refresh (holds A's rules), release C: recreated, now in line"
 refresh "$A" "$C" STUB_MON=1
 ((rc == 0)) && recreated && ok "recreated and passes" || bad "rc=$rc: $out"
-[[ "$(sort -u "$tmp/loaded")" == "$(printf '%s\n' FirewallNotLoaded SiteDown Watchdog)" ]] &&
+[[ "$(sort -u "$tmp/loaded")" == "$(printf '%s\n' FirewallNotLoaded HostDiskFull SiteDown Watchdog)" ]] &&
 	ok "Prometheus now has C's alerts" || bad "loaded: $(cat "$tmp/loaded")"
 
 echo "== the same commit deployed again: recreated"
@@ -174,6 +185,15 @@ refresh "$A" "$B" STUB_MON=1 STUB_STALE=1
 ((rc != 0)) && ok "exit non-zero" || bad "rc=0: $out"
 grep -q 'missing FirewallNotLoaded' <<<"$out" && ok "names the missing alert" || bad "output: $out"
 
+echo "== Prometheus answers only after a few polls (still starting): waits, then passes"
+refresh "$A" "$B" STUB_MON=1 STUB_LAG=2 RECS_MONITORING_WAIT=20
+((rc == 0)) && ok "exit 0" || bad "rc=$rc: $out"
+(($(grep -c 'api/v1/rules' "$tmp/log") > 2)) && ok "polled again" || bad "polls: $(grep -c 'api/v1/rules' "$tmp/log")"
+
+echo "== the second rules file counts: Prometheus without it fails"
+refresh "$A" "$B" STUB_MON=1 STUB_STALE=1
+grep -q 'missing HostDiskFull' <<<"$out" && ok "names HostDiskFull" || bad "output: $out"
+
 echo "== Prometheus never answers: fails"
 start=$SECONDS
 refresh "$A" "$B" STUB_MON=1 STUB_PROM_DOWN=1
@@ -196,8 +216,13 @@ refresh "$A" "$B" STUB_MON=1 STUB_PS_FAIL=1
 ran ' up -d' && bad "ran up: $(cat "$tmp/log")" || ok "no up -d"
 
 echo "== up -d fails: fails"
-refresh "$A" "$B" STUB_MON=1 STUB_UP_FAIL=1
-((rc != 0)) && ok "exit non-zero" || bad "rc=0: $out"
+for f in all plain recreate; do
+	refresh "$A" "$B" STUB_MON=1 STUB_UP_FAIL=$f
+	((rc != 0)) && ok "$f: exit non-zero" || bad "$f: rc=0: $out"
+	ran 'api/v1/rules' && bad "$f: went on to poll Prometheus" || ok "$f: stopped there"
+done
+refresh "$A" "$B" STUB_MON=1 STUB_UP_FAIL=recreate
+grep -q 'recreating Prometheus and Alertmanager failed' <<<"$out" && ok "says the recreate failed" || bad "output: $out"
 
 echo "== RECS_MONITORING_WAIT not a number: fails before touching anything"
 for w in 90s 'a[$(touch '"$tmp"'/pwned)]'; do
