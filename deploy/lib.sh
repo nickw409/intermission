@@ -463,29 +463,43 @@ rule_file_alerts() {
 }
 
 # monitoring_id SERVICE: the id of SERVICE's container in the monitoring profile, in any state;
-# nothing if there is none. Fails if compose fails or lists more than one, or not an id.
+# nothing if there is none. Fails, saying why, if compose fails, lists more than one (a leftover,
+# say from an interrupted recreate or a scale-up: `rm -sf SERVICE`, then `up -d`, leaves one; the
+# data is in a named volume, which rm keeps), or prints something that is not an id.
 monitoring_id() {
   local ids
-  ids="$(compose --profile monitoring ps -a -q "$1")" || return 1
-  [[ -z "$ids" || "$ids" =~ ^[0-9a-f]{12,64}$ ]] || return 1
+  ids="$(compose --profile monitoring ps -a -q "$1")" || { log "docker compose ps -q $1 failed"; return 1; }
+  if [[ "$ids" == *$'\n'* ]]; then
+    log "more than one $1 container: $(tr '\n' ' ' <<<"$ids" | tr -cd '0-9a-f '); remove them with \`docker compose --profile monitoring rm -sf $1\`, then run \`docker compose --profile monitoring up -d\`"
+    return 1
+  fi
+  [[ -z "$ids" || "$ids" =~ ^[0-9a-f]{12,64}$ ]] || { log "docker compose ps -q $1 printed no container id"; return 1; }
   printf '%s\n' "$ids"
 }
 
-# container_addr ID NETWORK: the IPv4 address container ID has on the compose network NETWORK
-# (the network key is <project>_NETWORK), if the container is running; else nothing and exit 1.
-# The check talks to that address, not to a published loopback port: a container's address on
-# a Docker bridge belongs to that container alone, so the answers come from it.
+# container_addr ID NETWORK: the IPv4 address container ID has on its compose project's network
+# NETWORK (the network named exactly <project>_NETWORK, the project read from the container's
+# com.docker.compose.project label, which is how compose found it), if the container is running.
+# Otherwise prints why and exits 1. The check talks to that address, not to a published loopback
+# port: a container's address on a Docker bridge belongs to that container alone, so the answers
+# come from it.
 container_addr() {
-  local line status rest kv addr=""
+  local line status project rest kv want addr="" found=0
   line="$(docker inspect --type container \
-    -f '{{.State.Status}}{{range $k, $v := .NetworkSettings.Networks}} {{$k}}={{$v.IPAddress}}{{end}}' "$1" 2>/dev/null)" \
-    || return 1
-  read -r status rest <<<"$line"
-  [[ "$status" == running ]] || return 1
+    -f '{{.State.Status}} {{index .Config.Labels "com.docker.compose.project"}}{{range $k, $v := .NetworkSettings.Networks}} {{$k}}={{$v.IPAddress}}{{end}}' "$1" 2>/dev/null)" \
+    || { echo "cannot be inspected (gone?)"; return 1; }
+  read -r status project rest <<<"$line"
+  [[ "$status" == running ]] || { echo "is not running (status ${status:-unknown})"; return 1; }
+  [[ "$project" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || { echo "has no compose project label"; return 1; }
+  want="${project}_$2"
   for kv in $rest; do
-    [[ "${kv%%=*}" == *"_$2" ]] && addr="${kv#*=}"
+    if [[ "${kv%%=*}" == "$want" ]]; then
+      found=$((found + 1))
+      addr="${kv#*=}"
+    fi
   done
-  [[ "$addr" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || return 1
+  ((found <= 1)) || { echo "is on network $want more than once"; return 1; }
+  [[ "$addr" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || { echo "has no IPv4 address on network $want"; return 1; }
   printf '%s\n' "$addr"
 }
 
@@ -533,8 +547,10 @@ refresh_monitoring() {
   want="$(rule_file_alerts "$DEPLOY_DIR/alerts")"
   deadline=$((SECONDS + wait))
   while :; do
-    if ! prom_addr="$(container_addr "$prom_id" monitoring)" || ! am_addr="$(container_addr "$am_id" alerts)"; then
-      diff="Prometheus and Alertmanager are not both running (containers ${prom_id:0:12}, ${am_id:0:12})"
+    if ! prom_addr="$(container_addr "$prom_id" monitoring)"; then
+      diff="Prometheus and Alertmanager are not both running: Prometheus container ${prom_id:0:12} $prom_addr"
+    elif ! am_addr="$(container_addr "$am_id" alerts)"; then
+      diff="Prometheus and Alertmanager are not both running: Alertmanager container ${am_id:0:12} $am_addr"
     elif ! curl -q -fs --noproxy '*' -o /dev/null --max-time 3 "http://$am_addr:9093/-/ready"; then
       diff="Alertmanager is not ready (container ${am_id:0:12} at $am_addr)"
     elif ! got="$(alert_names "http://$prom_addr:9090")"; then

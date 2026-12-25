@@ -99,7 +99,7 @@ echo "$*" >> "$STUB_LOG.docker"
 case "$1 ${2:-}" in
   "image inspect") exit 0 ;;
   "inspect --format") echo "intermission-x:$(tag)"; exit 0 ;;
-  "inspect --type") echo "running deploy_monitoring=172.32.0.2 deploy_alerts=172.33.0.2"; exit 0 ;;
+  "inspect --type") echo "running intermission intermission_monitoring=172.32.0.2 intermission_alerts=172.33.0.2"; exit 0 ;;
 esac
 [[ "$1" == compose ]] || exit 0
 a=" $* "

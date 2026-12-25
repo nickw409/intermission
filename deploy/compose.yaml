@@ -217,7 +217,8 @@ services:
         bind: { create_host_path: false }
       - prometheus-data:/prometheus
     # backend: scrape recs-api. metrics (internal): node-exporter, Alertmanager and Grafana.
-    # monitoring: plain bridge, only so the loopback port can be published.
+    # monitoring: plain bridge for the loopback port, and the network on which release.sh's
+    # post-release check (lib.sh refresh_monitoring) reaches this container by its address.
     networks: [backend, metrics, monitoring]
     mem_limit: 1g
     pids_limit: 256
@@ -252,8 +253,9 @@ services:
       - alertmanager-data:/alertmanager
     # Public resolvers, like recs-api: the host firewall keeps containers off the LAN's.
     dns: [9.9.9.9, 149.112.112.112]
-    # metrics (internal): Prometheus sends alerts here. alerts: the way out, and the loopback
-    # port. Never backend or egress, so recs-api cannot reach this API to silence alerts.
+    # metrics (internal): Prometheus sends alerts here. alerts: the way out, the loopback port,
+    # and the network on which release.sh's post-release check reaches this container by its
+    # address. Never backend or egress, so recs-api cannot reach this API to silence alerts.
     networks: [metrics, alerts]
     mem_limit: 128m
     pids_limit: 64
@@ -348,13 +350,16 @@ networks:
       com.docker.network.bridge.name: ${RECS_EGRESS_BRIDGE:-}
   # Alertmanager's way out (ntfy.sh, Healthchecks.io: HTTPS only). Like egress, deploy/.env names
   # its bridge on the production host (RECS_ALERT_BRIDGE=br-intm-alerts), and the host firewall
-  # lets this bridge out too (RECS_FW_ALERT_BRIDGE).
+  # lets this bridge out too (RECS_FW_ALERT_BRIDGE). Not internal: the post-release check also
+  # reaches Alertmanager here by its container address (see monitoring below).
   alerts:
     driver_opts:
       com.docker.network.bridge.name: ${RECS_ALERT_BRIDGE:-}
   # Monitoring traffic (Prometheus <-> node-exporter and Alertmanager, Grafana -> Prometheus).
   metrics:
     internal: true
-  # Plain bridge used only to publish Prometheus' and Grafana's loopback ports, which Docker
-  # cannot do from internal-only networks.
+  # Plain bridge that publishes Prometheus' and Grafana's loopback ports, which Docker cannot
+  # do from internal-only networks. release.sh's post-release check (lib.sh refresh_monitoring)
+  # also reaches Prometheus here by its container address, and Alertmanager the same way on
+  # alerts: both must stay non-internal plain bridges with those services on them.
   monitoring: {}

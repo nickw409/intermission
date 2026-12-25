@@ -64,8 +64,10 @@ E="$(commit E)"
 # STUB_NO_RECREATE is set: same containers) and makes the stub Prometheus load the checkout's
 # alert names (unless STUB_STALE is set). `docker inspect --type container` reports a known
 # container's state (prometheus: STUB_PROM_STATE; alertmanager: exited with STUB_AM_DOWN) and
-# its addresses on the compose networks (Prometheus on deploy_monitoring, Alertmanager on
-# deploy_alerts; STUB_NO_NET leaves those out); an unknown id fails.
+# its compose project label (intermission) and its addresses on the compose networks
+# (Prometheus on intermission_monitoring, Alertmanager on intermission_alerts; STUB_NO_NET
+# leaves those out; STUB_LOOKALIKE also attaches look-alike x_monitoring / x_alerts networks,
+# whose addresses 10.9.9.1 / 10.9.9.2 answer like the squatter below); an unknown id fails.
 # curl: only the current containers' addresses answer: Prometheus' :9090/api/v1/rules with the
 # loaded names (STUB_PROM_DOWN fails it; STUB_LAG=N fails the first N calls, a Prometheus still
 # starting), Alertmanager's :9093/-/ready (fails with STUB_AM_NOTREADY). 127.0.0.1 is not the
@@ -79,13 +81,15 @@ a=" $* "
 if [[ "$1" == inspect ]]; then
   id="${*: -1}" st=$(cat "$STUB_STATE/prometheus") am=$(cat "$STUB_STATE/alertmanager") n=$(cat "$STUB_STATE/n")
   if [[ "$id" == "$st" ]]; then
-    printf '%s deploy_backend=172.30.0.%s deploy_metrics=172.31.0.%s' "${STUB_PROM_STATE:-running}" "$n" "$n"
-    [[ -n "${STUB_NO_NET:-}" ]] || printf ' deploy_monitoring=172.32.0.%s' "$n"
+    printf '%s intermission intermission_backend=172.30.0.%s intermission_metrics=172.31.0.%s' "${STUB_PROM_STATE:-running}" "$n" "$n"
+    [[ -n "${STUB_NO_NET:-}" ]] || printf ' intermission_monitoring=172.32.0.%s' "$n"
+    [[ -z "${STUB_LOOKALIKE:-}" ]] || printf ' x_monitoring=10.9.9.1'
     echo
   elif [[ "$id" == "$am" ]]; then
-    printf '%s deploy_metrics=172.31.1.%s' "$([[ -n "${STUB_AM_DOWN:-}" ]] && echo exited || echo running)" "$n"
-    [[ -n "${STUB_NO_NET:-}" ]] || printf ' deploy_alerts=172.33.0.%s' "$n"
-    echo
+    printf '%s intermission' "$([[ -n "${STUB_AM_DOWN:-}" ]] && echo exited || echo running)"
+    [[ -z "${STUB_LOOKALIKE:-}" ]] || printf ' x_alerts=10.9.9.2'
+    [[ -n "${STUB_NO_NET:-}" ]] || printf ' intermission_alerts=172.33.0.%s' "$n"
+    printf ' intermission_metrics=172.31.1.%s\n' "$n"
   else
     echo "Error: No such container: $id" >&2; exit 1
   fi
@@ -101,8 +105,14 @@ case "$a" in
     [[ -z "${STUB_AM_DOWN:-}" && "$a" == *" --status running "* ]] && echo alertmanager
     exit 0 ;;
   *" ps -a -q "*)
-    [[ -z "${STUB_PSQ_FAIL:-}" ]] || exit 1
+    case "${STUB_PSQ_FAIL:-}" in
+      "") ;;
+      after) [[ $(cat "$STUB_STATE/n") == 0 ]] || exit 1 ;;
+      *) exit 1 ;;
+    esac
+    [[ $(cat "$STUB_STATE/n") != 0 && "${STUB_GONE:-}" == "${*: -1}" ]] && exit 0
     cat "$STUB_STATE/${*: -1}"
+    [[ -z "${STUB_PSQ_MULTI:-}" ]] || printf '%064x\n' $((0xc000))
     exit 0 ;;
   *" up -d"*)
     case "${STUB_UP_FAIL:-}" in
@@ -111,10 +121,10 @@ case "$a" in
       recreate) [[ "$a" != *" --force-recreate "* ]] || exit 1 ;;
     esac
     if [[ "$a" == *" --force-recreate "* && "$a" == *" prometheus "* ]]; then
-      if [[ -z "${STUB_NO_RECREATE:-}" ]]; then
+      if [[ "${STUB_NO_RECREATE:-}" != both ]]; then
         n=$(( $(cat "$STUB_STATE/n") + 1 )); echo "$n" > "$STUB_STATE/n"
-        printf '%064x\n' "$((0xa000 + n))" > "$STUB_STATE/prometheus"
-        printf '%064x\n' "$((0xb000 + n))" > "$STUB_STATE/alertmanager"
+        [[ "${STUB_NO_RECREATE:-}" == prometheus ]] || printf '%064x\n' "$((0xa000 + n))" > "$STUB_STATE/prometheus"
+        [[ "${STUB_NO_RECREATE:-}" == alertmanager ]] || printf '%064x\n' "$((0xb000 + n))" > "$STUB_STATE/alertmanager"
       fi
       [[ -n "${STUB_STALE:-}" ]] || sed -n 's/^ *- alert: *//p' "$STUB_REPO"/deploy/alerts/*.yml > "$STUB_LOADED"
     fi ;;
@@ -125,6 +135,8 @@ cat >"$tmp/bin/curl" <<'EOF'
 #!/usr/bin/env bash
 url="${*: -1}"
 echo "curl $url" >> "$STUB_LOG"
+np=""; prev=""; for x in "$@"; do [[ "$prev" == --noproxy && "$x" == '*' ]] && np=1; prev="$x"; done
+[[ -n "$np" ]] || { echo "curl without --noproxy '*': $url" >> "$STUB_LOG"; exit 5; } # http_proxy is set: it would go there
 n=$(cat "$STUB_STATE/n")
 names() { # names FILE: a rules API answer with the alert names in FILE
   printf '{"status":"success","data":{"groups":[{"name":"intermission","file":"/x.yml","rules":['
@@ -134,6 +146,10 @@ names() { # names FILE: a rules API answer with the alert names in FILE
 }
 case "$url" in
   http://127.0.0.1:9093/-/ready) [[ -n "${STUB_SQUAT:-}" ]] || exit 7 ;;
+  http://10.9.9.2:9093/-/ready) ;;
+  http://10.9.9.1:9090/api/v1/rules*)
+    sed -n 's/^ *- alert: *//p' "$STUB_REPO"/deploy/alerts/*.yml > "$STUB_LOADED.squat"
+    names "$STUB_LOADED.squat" ;;
   http://127.0.0.1:9090/api/v1/rules*)
     [[ -n "${STUB_SQUAT:-}" ]] || exit 7
     sed -n 's/^ *- alert: *//p' "$STUB_REPO"/deploy/alerts/*.yml > "$STUB_LOADED.squat"
@@ -173,7 +189,7 @@ refresh() {
 	# timeout: a refresh that ignores its deadline fails here instead of hanging the job
 	out="$(timeout 30 env PATH="$tmp/bin:$PATH" STUB_LOG="$tmp/log" STUB_STATE="$tmp/state" STUB_REPO="$tmp/repo" STUB_LOADED="$tmp/loaded" \
 		RECS_ENV_FILE="$tmp/env" RECS_LOCK_FILE="$tmp/ops.lock" RECS_MONITORING_WAIT=2 "$@" \
-		bash -c "source '$tmp/repo/deploy/lib.sh'; refresh_monitoring || exit 1" 2>&1)" # as release.sh calls it: errexit off
+		http_proxy=http://proxy.invalid:3128 bash -c "source '$tmp/repo/deploy/lib.sh'; refresh_monitoring || exit 1" 2>&1)" # as release.sh calls it: errexit off
 	rc=$?
 }
 ran() { grep -q -- "$1" "$tmp/log"; }
@@ -197,6 +213,7 @@ ran 'compose .*--profile monitoring up -d$' && ok "profile up -d" || bad "no pro
 recreated && ok "recreated" || bad "not recreated: $(cat "$tmp/log")"
 ran 'curl http://172.32.0.1:9090/api/v1/rules' && ok "asked the new Prometheus, at its address, for its rules" || bad "rules not checked: $(cat "$tmp/log")"
 ran 'curl http://172.33.0.1:9093/-/ready' && ok "asked the new Alertmanager, at its address, whether it is ready" || bad "Alertmanager not checked: $(cat "$tmp/log")"
+ran "curl without --noproxy" && bad "a curl would go through http_proxy: $(cat "$tmp/log")" || ok "every curl bypasses proxies"
 ran 'curl http://127.0.0.1' && bad "asked a loopback port: $(cat "$tmp/log")" || ok "never asked a loopback port"
 [[ "$(grep -n -- '--force-recreate' "$tmp/log" | cut -d: -f1)" -lt "$(grep -n 'api/v1/rules' "$tmp/log" | head -n 1 | cut -d: -f1)" ]] &&
 	ok "checked after the recreate" || bad "order: $(cat "$tmp/log")"
@@ -223,6 +240,7 @@ echo "== Prometheus restarting (crash loop): refreshed, not skipped"
 refresh "$A" "$B" STUB_MON=1 STUB_PROM_STATE=restarting
 recreated && ok "recreated" || bad "skipped: $(cat "$tmp/log")"
 ((rc != 0)) && ok "fails while it does not run" || bad "rc=0: $out"
+grep -q 'Prometheus container [0-9a-f]* is not running (status restarting)' <<<"$out" && ok "names the status" || bad "output: $out"
 
 echo "== an alert removed: Prometheus must drop it too"
 refresh "$D" "$E" STUB_MON=1
@@ -274,12 +292,49 @@ refresh "$A" "$B" STUB_MON=1 STUB_SQUAT=1 STUB_STALE=1
 echo "== the containers have no address on their compose network: fails"
 refresh "$A" "$B" STUB_MON=1 STUB_SQUAT=1 STUB_NO_NET=1
 ((rc != 0)) && ok "exit non-zero" || bad "rc=0: $out"
+grep -q 'no IPv4 address on network intermission_monitoring' <<<"$out" && ok "names the network" || bad "output: $out"
+
+echo "== look-alike networks (x_monitoring, x_alerts) attached too: only the project's count"
+refresh "$A" "$B" STUB_MON=1 STUB_LOOKALIKE=1
+((rc == 0)) && ok "exit 0 on the project's networks" || bad "rc=$rc: $out"
+ran 'curl http://10.9.9' && bad "asked a look-alike network's address: $(cat "$tmp/log")" || ok "never asked the look-alikes"
+refresh "$A" "$B" STUB_MON=1 STUB_LOOKALIKE=1 STUB_NO_NET=1
+((rc != 0)) && ok "only look-alikes: exit non-zero" || bad "rc=0 on a look-alike network: $out"
 
 echo "== the recreate leaves the same containers: fails, without polling"
-refresh "$A" "$B" STUB_MON=1 STUB_NO_RECREATE=1
+refresh "$A" "$B" STUB_MON=1 STUB_NO_RECREATE=both
 ((rc != 0)) && ok "exit non-zero" || bad "rc=0 with the old containers: $out"
 grep -q 'not recreated' <<<"$out" && ok "says why" || bad "output: $out"
 ran 'curl ' && bad "polled anyway: $(cat "$tmp/log")" || ok "no poll"
+
+echo "== the recreate leaves one of the containers: fails, without polling"
+for svc in prometheus alertmanager; do
+	refresh "$A" "$B" STUB_MON=1 STUB_NO_RECREATE=$svc
+	((rc != 0)) && ok "$svc kept: exit non-zero" || bad "rc=0 with the old $svc: $out"
+	grep -q 'not recreated' <<<"$out" && ok "says why" || bad "output: $out"
+	ran 'curl ' && bad "polled anyway: $(cat "$tmp/log")" || ok "no poll"
+done
+
+echo "== a container is gone after the recreate: fails, without polling"
+for svc in prometheus alertmanager; do
+	refresh "$A" "$B" STUB_MON=1 STUB_GONE=$svc
+	((rc != 0)) && ok "no $svc: exit non-zero" || bad "rc=0: $out"
+	grep -q 'no Prometheus or Alertmanager container after the recreate' <<<"$out" && ok "says why" || bad "output: $out"
+	ran 'curl ' && bad "polled anyway: $(cat "$tmp/log")" || ok "no poll"
+done
+
+echo "== the new container ids cannot be read: fails, without polling"
+refresh "$A" "$B" STUB_MON=1 STUB_PSQ_FAIL=after
+((rc != 0)) && ok "exit non-zero" || bad "rc=0: $out"
+grep -q 'no Prometheus or Alertmanager container after the recreate' <<<"$out" && ok "says why" || bad "output: $out"
+ran 'curl ' && bad "polled anyway: $(cat "$tmp/log")" || ok "no poll"
+
+echo "== compose lists more than one container for a service: fails before touching anything"
+refresh "$A" "$B" STUB_MON=1 STUB_PSQ_MULTI=1
+((rc != 0)) && ok "exit non-zero" || bad "rc=0: $out"
+grep -q 'more than one prometheus container' <<<"$out" && ok "says so" || bad "output: $out"
+grep -q -- 'remove them with `docker compose --profile monitoring rm -sf prometheus`, then run `docker compose --profile monitoring up -d`' <<<"$out" && ok "gives the way out" || bad "output: $out"
+ran ' up -d' && bad "ran up: $(cat "$tmp/log")" || ok "no up -d"
 
 echo "== the old container ids cannot be read: fails before touching anything"
 refresh "$A" "$B" STUB_MON=1 STUB_PSQ_FAIL=1

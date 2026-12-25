@@ -103,18 +103,38 @@ The steps below are what it does, for reference and for fixing a step by hand.
    running monitoring profile up to the deployed commit by itself (`deploy.md`, step 10) and
    says so, or exits non-zero. By hand (after a release that reported a failure there, or one
    from before step 10 existed), run the `up -d` above again, then recreate Prometheus and
-   Alertmanager and check that they have the commit's files:
+   Alertmanager and check that they have the commit's files. Like step 10, ask the recreated
+   containers at their own addresses on their compose networks (Prometheus on
+   `intermission_monitoring`, Alertmanager on `intermission_alerts`), not through the loopback
+   ports, so the answers come from those containers:
    ```bash
-   sudo -u deploy -H docker compose -f deploy/compose.yaml --profile monitoring up -d --force-recreate --no-deps prometheus alertmanager
-   curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:9093/-/ready
-   curl -s http://127.0.0.1:9090/api/v1/targets | grep -o '"scrapePool":"[a-z-]*"\|"health":"[a-z]*"' | paste - -
-   curl -s http://127.0.0.1:9090/api/v1/rules | grep -o '"name":"Firewall[A-Za-z]*"' | sort -u
+   dc() { sudo -u deploy -H docker compose -f deploy/compose.yaml --profile monitoring "$@"; }
+   dc up -d --force-recreate --no-deps prometheus alertmanager
+   prom="$(sudo -u deploy -H docker inspect -f '{{(index .NetworkSettings.Networks "intermission_monitoring").IPAddress}}' "$(dc ps -q prometheus)")"
+   am="$(sudo -u deploy -H docker inspect -f '{{(index .NetworkSettings.Networks "intermission_alerts").IPAddress}}' "$(dc ps -q alertmanager)")"
+   curl -s --noproxy '*' -o /dev/null -w '%{http_code}\n' "http://$am:9093/-/ready"
+   curl -s --noproxy '*' "http://$prom:9090/api/v1/targets" | grep -o '"scrapePool":"[a-z-]*"\|"health":"[a-z]*"' | paste - -
+   curl -s --noproxy '*' "http://$prom:9090/api/v1/rules" | grep -o '"name":"Firewall[A-Za-z]*"' | sort -u
    ```
-   The first line should print `200` (Alertmanager is ready), every job should show
+   If `docker inspect` says there is no such network entry, or `ps -q` prints two ids, the
+   container is not where it should be: see the recovery below. The first line should print
+   `200` (Alertmanager is ready), every job should show
    `"health":"up"`, `host-firewall` among them, and the last line should list the five
    `Firewall*` alerts. A running Grafana keeps its old `grafana-datasource.yml` the same way:
    recreate it too (`--profile dashboards up -d --force-recreate grafana`) after a commit that
    changes it.
+
+   If `release.sh` (step 10) reports "more than one prometheus container" (or alertmanager), a
+   leftover container of that service is still there, for example from an interrupted recreate.
+   Remove that service's containers and start one again (its data is in a named volume, which
+   `rm` keeps), then run the recreate and the check again:
+   ```bash
+   dc rm -sf prometheus   # or alertmanager, as the message says
+   dc up -d
+   ```
+   Both checks reach the containers through the host's routes to Docker's bridge
+   networks: keep Tailscale's `--accept-routes` off on the host (the default on Linux), since
+   accepted subnet routes could cover the same address ranges.
 7. **Check it** (the acceptance test):
    - Within 5 minutes Healthchecks shows the check as **up**.
    - Send a test alert. Your phone shows "Intermission firing: RunbookTest" within a minute,
