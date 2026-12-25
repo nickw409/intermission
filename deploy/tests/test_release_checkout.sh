@@ -20,6 +20,9 @@
 #   - untracked files in the checkout survive a deploy
 #   - an artifact the new recs-model refuses (3), no CURRENT (4), or a check that hangs: exit 1,
 #     nothing changed; only a refusal records artifact_check 1; a hung check's container is removed
+#   - automatic deploys: paused (auto-release.paused, next to the history) by a release that fails
+#     after the switch and, before the switch, by going back to an older version; not by a forward
+#     release, a re-check or a release refused before any change
 #   - Docker calls that hang after the switch (ps, logs) do not hold up the rollback; a hung
 #     monitoring `up` leaves the release in place
 #   - a `compose up` or a smoke test that hangs is stopped and rolled back, never left half-done
@@ -58,6 +61,9 @@ cat > "$tmp/seed/deploy/smoke.sh" <<'EOF'
 t="$(sed -n 's/^TAG=//p' "$RECS_ENV_FILE" | tail -n 1)"
 echo "smoke $t" >> "$STUB_LOG"
 [[ "${STUB_HANG:-}" != "smoke $t" ]] || sleep 8
+echo "mark $(cat "$STUB_REPO/../release.unfinished" 2>&1)" >> "$STUB_LOG"
+# STUB_KILL: release.sh dies here, as in a reboot (its pid is in the lock file).
+[[ "${STUB_KILL:-}" != "$t" ]] || kill -KILL "$(sed -n 's/.* pid \([0-9]*\) .*/\1/p' "$RECS_LOCK_FILE")"
 [[ "$t" != "${STUB_SMOKE_FAIL:-none}" ]] && exit 0
 # STUB_SMASH: a failing release that also left a change in a tracked file. STUB_PLANT: one that
 # left an untracked file where A has one (as Docker does with a missing bind-mount source).
@@ -123,6 +129,7 @@ case "$a" in
     exit 0 ;;
   *" --profile monitoring ps -a -q "*) printf '%064x\n' "$(cat "$STUB_LOG.recreated" 2>/dev/null || echo 0)" ;;
   *" --profile monitoring up -d "*)
+    [[ -z "${STUB_KILL_MON:-}" ]] || kill -KILL "$(sed -n 's/.* pid \([0-9]*\) .*/\1/p' "$RECS_LOCK_FILE")"
     [[ -z "${STUB_MON_UP_FAIL:-}" ]] || exit 1
     [[ "$a" != *" --force-recreate "* ]] || echo $(( $(cat "$STUB_LOG.recreated" 2>/dev/null || echo 0) + 1 )) > "$STUB_LOG.recreated" ;;
   *" up -d "*) echo "up $(tag) $(cat "$STUB_REPO/deploy/compose.yaml") head=$(git -C "$STUB_REPO" rev-parse --short=7 HEAD)" >> "$STUB_LOG"
@@ -156,7 +163,7 @@ chmod 755 "$tmp/bin/"* "$tmp/gitwrap/git"
 
 # host [HEAD]: a fresh clone at HEAD (default A), running A.
 host() {
-  rm -rf "$tmp/repo" "$tmp/data" "$tmp/history" "$tmp/log" "$tmp/log.docker"
+  rm -rf "$tmp/repo" "$tmp/data" "$tmp/history" "$tmp/log" "$tmp/log.docker" "$tmp/auto-release.paused" "$tmp/release.unfinished"
   g clone -q "$tmp/origin.git" "$tmp/repo"
   git -C "$tmp/repo" checkout -q "${1:-$A}" 2>/dev/null || git -C "$tmp/repo" reset -q --hard "${1:-$A}"
   mkdir -p "$tmp/data"/{db,exports,posters,reports,artifacts}
@@ -174,6 +181,7 @@ rel() {
     RECS_HISTORY_FILE="$tmp/history" "${envs[@]}" "$tmp/repo/deploy/release.sh" "${args[@]}" 2>&1)"
   rc=$?
 }
+unfinished="$tmp/release.unfinished"
 head_() { git -C "$tmp/repo" rev-parse HEAD; }
 # no_docker: release.sh made no docker call but the access probe (docker version).
 no_docker() { ! grep -qv '^version ' "$tmp/log.docker"; }
@@ -414,7 +422,11 @@ host
 rel "$B" -- STUB_MON=1 STUB_SMOKE_FAIL="$b"
 [[ $rc -ne 0 ]] && ! grep -q -- '--profile monitoring up' "$tmp/log.docker" && ok "failed release: not refreshed" || bad "rc=$rc docker: $(cat "$tmp/log.docker")"
 host
+rel "$B" -- STUB_MON=1 STUB_KILL_MON=1
+[[ $rc -ne 0 && -e "$unfinished" ]] && ok "killed during the refresh: marked unfinished" || bad "rc=$rc $(cat "$unfinished" 2>/dev/null)"
+host
 rel "$B" -- STUB_MON=1 STUB_MON_UP_FAIL=1
+[[ ! -e "$unfinished" ]] && ok "refresh failed: the release itself is finished" || bad "still marked"
 [[ $rc -ne 0 ]] && ok "refresh failed: exit non-zero" || bad "exit 0: $out"
 [[ "$(head_)" == "$B" && "$(tag_)" == "$b" ]] && ok "the release stays (no rollback)" || bad "head=$(head_) TAG=$(tag_)"
 grep -q "^$b " "$tmp/history" && ok "recorded in the history" || bad "history: $(cat "$tmp/history" 2>/dev/null)"
@@ -435,7 +447,7 @@ for how in 3 4 help check; do
   [[ $rc -eq 1 ]] && ok "$how: exit 1" || bad "$how: exit $rc: $out"
   [[ "$(head_)" == "$A" && "$(tag_)" == "$a" ]] && ! grep -q '^up ' "$tmp/log" && ok "$how: nothing changed" || bad "$how: head=$(head_) TAG=$(tag_) log: $(cat "$tmp/log")"
   if [[ $how == 3 ]]; then
-    grep -q '{task="artifact_check"} 1' "$prom" 2>/dev/null && ok "3: artifact_check 1 recorded" || bad "3: no artifact_check 1"
+    grep -q 'last_status{task="artifact_check"} 1' "$prom" 2>/dev/null && ok "3: artifact_check 1 recorded" || bad "3: no artifact_check 1"
   else
     [[ ! -e "$prom" ]] && ok "$how: no artifact_check recorded" || bad "$how: $(cat "$prom")"
   fi
@@ -471,6 +483,57 @@ rel "$B" -- STUB_HANG=version RECS_QUICK_TIMEOUT=2
 host
 rel "$B" -- STUB_MON=1 STUB_HANG=monitoring RECS_UP_TIMEOUT=2
 [[ $rc -eq 1 && "$(tag_)" == "$b" ]] && grep -q 'monitoring up -d failed' <<<"$out" && ok "monitoring up hangs: stopped, the release stays" || bad "monitoring: rc=$rc TAG=$(tag_): $out"
+
+echo "== automatic deploys are paused by a failure after the switch and by going back"
+paused="$tmp/auto-release.paused"
+host
+rel "$B"
+[[ $rc -eq 0 && ! -e "$paused" ]] && ok "forward: not paused" || bad "rc=$rc $(cat "$paused" 2>/dev/null)"
+rel "$B"
+[[ $rc -eq 0 && ! -e "$paused" ]] && ok "re-check: not paused" || bad "rc=$rc $(cat "$paused" 2>/dev/null)"
+rel "$A" -- STUB_CHECK_RC=3
+[[ $rc -eq 1 && ! -e "$paused" ]] && ok "refused before any change: not paused" || bad "rc=$rc $(cat "$paused" 2>/dev/null)"
+rel "$A"
+[[ $rc -eq 0 && "$(tag_)" == "$a" ]] && grep -q "$a was deployed by hand over $b" "$paused" && ok "back to A: paused, says why" || bad "rc=$rc $(cat "$paused" 2>/dev/null): $out"
+host
+rel "$B" -- STUB_SMOKE_FAIL="$b"
+[[ $rc -eq 1 ]] && grep -q "release $b failed" "$paused" && ok "failed and rolled back: paused" || bad "rc=$rc $(cat "$paused" 2>/dev/null)"
+rel "$B" -- STUB_KILL="$a" STUB_SMOKE_FAIL="$b"
+[[ $rc -ne 0 && -e "$unfinished" ]] && grep -q "release $b failed" "$paused" && ok "killed during the rollback: already paused, and marked unfinished" || bad "rc=$rc $(cat "$paused" 2>/dev/null)"
+host; echo "by hand" > "$paused"
+rel "$B"
+[[ $rc -eq 0 && "$(cat "$paused")" == "by hand" ]] && ok "a successful release keeps the owner's pause" || bad "rc=$rc $(cat "$paused" 2>/dev/null)"
+host; echo "by hand" > "$paused"
+rel "$B" -- INTERMISSION_AUTO_RELEASE=1
+[[ $rc -eq 75 && "$(tag_)" == "$a" && ! -e "$unfinished" ]] && ok "paused during an automatic run: stops before the switch" || bad "rc=$rc TAG=$(tag_): $out"
+
+echo "== a release that dies half-way leaves its mark; a version that passes the smoke test clears it"
+host
+rel "$B"
+grep -q "^mark .*release $b over $a" "$tmp/log" && [[ ! -e "$unfinished" ]] && ok "marked during the release, cleared after it" || bad "log: $(cat "$tmp/log") $(cat "$unfinished" 2>/dev/null)"
+host
+rel "$B" -- STUB_KILL="$b"
+[[ $rc -ne 0 && "$(tag_)" == "$b" ]] && grep -q "release $b over $a" "$unfinished" && ok "killed before the smoke test ended: TAG is new, but marked" || bad "rc=$rc TAG=$(tag_) $(cat "$unfinished" 2>/dev/null)"
+rel "$B"
+[[ $rc -eq 0 && ! -e "$unfinished" ]] && ok "re-checked by hand: cleared" || bad "rc=$rc $(cat "$unfinished" 2>/dev/null)"
+host
+rel "$B" -- STUB_SMOKE_FAIL="$b"
+[[ $rc -eq 1 && ! -e "$unfinished" ]] && ok "rolled back: cleared" || bad "rc=$rc $(cat "$unfinished" 2>/dev/null)"
+host
+rel --no-rollback "$B" -- STUB_SMOKE_FAIL="$b"
+[[ $rc -eq 1 && -e "$unfinished" ]] && ok "failed and not rolled back: stays" || bad "rc=$rc"
+host; mkdir "$paused"
+rel "$B" -- STUB_SMOKE_FAIL="$b"
+[[ $rc -eq 1 && "$(tag_)" == "$a" && -e "$unfinished" ]] && ok "rolled back but could not pause: stays" || bad "rc=$rc TAG=$(tag_)"
+rmdir "$paused"
+host; mkdir "$unfinished"
+rel "$B"
+[[ $rc -eq 1 && "$(tag_)" == "$a" ]] && ! grep -q '^up ' "$tmp/log" && ok "cannot be marked: nothing deployed" || bad "rc=$rc TAG=$(tag_)"
+rmdir "$unfinished"
+host "$B"; sed -i "s/^TAG=.*/TAG=$b/" "$tmp/env"; mkdir "$paused"
+rel "$A"
+[[ $rc -eq 1 && "$(tag_)" == "$b" ]] && ! grep -q '^up ' "$tmp/log" && ok "cannot pause: does not go back" || bad "rc=$rc TAG=$(tag_)"
+rmdir "$paused"
 
 echo "== untracked files survive"
 host

@@ -117,7 +117,7 @@ sleep 0.2
 
 out="$(run_lib "acquire_lock x 1; limit 5 bash -c '[[ ! -e /proc/self/fd/9 ]] && echo CLOSED'")"
 [[ "$out" == *CLOSED* ]] && ok "the command does not inherit the lock" || bad "lock inherited: $out"
-for v in RECS_UP_TIMEOUT=5min RECS_SMOKE_TIMEOUT=0 RECS_CHECK_TIMEOUT=-1; do
+for v in RECS_UP_TIMEOUT=5min RECS_SMOKE_TIMEOUT=0 RECS_CHECK_TIMEOUT=-1 RECS_VERIFY_TIMEOUT=x RECS_FETCH_TIMEOUT=1.5 RECS_QUICK_TIMEOUT=0; do
   out="$(env "$v" bash -c "source '$here/lib.sh'; require_limits; echo GOT" 2>&1)"; rc=$?
   [[ $rc -eq 1 && "$out" == *"${v%%=*}"* && "$out" != *GOT* ]] && ok "require_limits refuses $v" || bad "$v: rc=$rc $out"
 done

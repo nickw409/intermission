@@ -1,8 +1,8 @@
 # Automated deploy (follow-up plan)
 
-Status: **step 0 done** (PR #68, 2026-11-12). **Step 1 built** (2026-12-21): Alertmanager with ntfy.sh push and a Healthchecks.io heartbeat; live once deployed and set up (`deploy/runbooks/monitoring.md`, "Alert delivery"); the owner confirmed alerts work on the Pi (2026-12-25). **Step 2 in progress**
-(2026-12-25): `release.sh` is ready for an unattended caller; the timer is not built. Steps 3–4
-have not started.
+Status: **step 0 done** (PR #68, 2026-11-12). **Step 1 built** (2026-12-21): Alertmanager with ntfy.sh push and a Healthchecks.io heartbeat; live once deployed and set up (`deploy/runbooks/monitoring.md`, "Alert delivery"); the owner confirmed alerts work on the Pi (2026-12-25). **Step 2 built**
+(2026-12-25): live once the owner enables the timer (`deploy/runbooks/deploy.md`, "Automatic
+deploys"). Steps 3–4 have not started.
 
 Production is a Raspberry Pi 4 that only serves; training runs on the desktop
 (`2026-11-12-pi-migration.md`). A release reaches the site only when someone runs
@@ -53,24 +53,24 @@ Dependabot security updates, not only promotions.
   plan first proposed, could kill it between the switch and the smoke test, with no rollback.
 - Runbook: `deploy/runbooks/deploy.md`, "Exit codes".
 
-### 2b. The timer (not built)
+### 2b. The timer (built 2026-12-25)
 
-A systemd timer (for example every 10 minutes) runs `deploy/auto-release.sh` as the deploy user:
+`intermission-auto-release.timer` runs `deploy/auto-release.sh` every 10 minutes as the deploy user.
+Runbook: `deploy/runbooks/deploy.md`, "Automatic deploys". What the first version of this plan missed:
 
-1. Skip if `data/ops/auto-release.paused` exists.
-2. Skip unless the newest green commit on `main` is newer than the running one. If it is the
-   running one, `release.sh` would re-check it, smoke test included, on every tick. If it is older
-   (CI is being re-run on the running commit), `release.sh` would refuse, and that must not pause.
-3. Run `deploy/release.sh` with no SHA.
-   - Exit 0: record `job_status release 0`.
-   - Exit 75: try again at the next tick. If it keeps failing for hours, alert (required
-     before the timer is enabled): not every lasting cause can be told from a temporary one, and
-     a host kept from reaching GitHub must not look like one with nothing to deploy.
-   - Anything else: create the pause file with the reason and record `job_status release 1`.
-- The systemd unit's own time limit must be longer than all of `release.sh`'s limits together,
-  rollback included, for the reason in 2a.
-- New alert `ReleaseFailed` on task `release`; `RetrainRequired` already covers the blocked case.
-- The owner clears the pause file after dealing with it (`deploy/runbooks/deploy.md` section).
+- **Going back by hand must pause the timer**, or the next tick deploys the bad version again. So
+  must any release that fails after the switch, whoever started it: `release.sh` writes the pause
+  file in both cases.
+- **A run that dies half-way** (a reboot) leaves `TAG` at the new version, which would then look up
+  to date. So does a release by hand that dies. `release.sh` marks every release as unfinished
+  just before the switch, and clears the mark once a version has passed its smoke test.
+- Only the owner deletes the pause file. Taking the site offline and restoring the database pause
+  the timer first (their runbooks).
+- The pause file is `deploy/auto-release.paused`, not in `data/ops/`, which is root's.
+- `ReleaseFailed` fires when a deploy needs a person, `AutoReleaseStale` after 6 hours without a
+  success: temporary failures that go on, a pause by hand, a stopped timer.
+- With no SHA, images already on the host are verified again before every deploy. A Sigstore outage
+  is a temporary failure, not a refusal (#207); `ImageVerifyUnavailable` fires if it lasts an hour.
 
 ### Before the timer is enabled (#98)
 
@@ -80,8 +80,9 @@ A systemd timer (for example every 10 minutes) runs `deploy/auto-release.sh` as 
   request could run code there.
 - **Owner decision (2026-12-25):** the host's outbound allowlist is documented, not enforced.
   GitHub, GHCR and Sigstore change their addresses, which makes firewall rules by address fragile.
-- `deploy/runbooks/deploy.md` documents the deploy user, the absence of credentials and the
-  allowlist (goes with 2b).
+- Documented in `deploy/runbooks/deploy.md`, "What the host trusts, and where it connects".
+- With the timer on, a commit on `main` runs as root on the host with no person in between: the owner
+  checks the GitHub settings the runbook lists.
 - The owner enables the timer.
 
 ## Step 3: automatic retrain when required

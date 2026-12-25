@@ -170,6 +170,11 @@ mf "$(c 2)" "$(c 4 | cut -c1-7)"; [[ $? -eq 1 ]] && ok "older: refused (1)" || b
 mf "$(c 4)" "${side:0:7}"; [[ $? -eq 1 ]] && ok "other line of history: refused (1)" || bad "diverged not refused"
 mf "$(c 4)" "1234abc"; [[ $? -eq 2 ]] && ok "unknown running TAG: fails closed (2)" || bad "unknown TAG not refused"
 
+mkdir -p "$tmp/gitbroken"
+printf '#!/usr/bin/env bash\n[[ " $* " != *" merge-base "* ]] || exit 128\nexec %s "$@"\n' "$(command -v git)" > "$tmp/gitbroken/git"
+chmod +x "$tmp/gitbroken/git"
+PATH="$tmp/gitbroken:$PATH" mf "$(c 4)" "$(c 2 | cut -c1-7)"; [[ $? -eq 2 ]] && ok "git fails: cannot tell (2), not \"older\"" || bad "git failure not 2"
+
 echo "== release.sh with no SHA"
 mkdir -p "$tmp/data"/{db,exports,posters,reports,artifacts}
 # rel TAG [ARGS...] [-- VAR=value...]: run release.sh with TAG in its env file.
@@ -226,7 +231,7 @@ rel "$(c 2 | cut -c1-7)"
 [[ $rc -eq 1 ]] && grep -q 'still missing' <<<"$out" && ok "images still missing: exit 1" || bad "rc=$rc out: $out"
 rm -f "$tmp/data/ops/textfile/intermission_job_image_verify.prom"
 rel "$(c 2 | cut -c1-7)" -- STUB_FETCH_REFUSE_HANG=1 RECS_FETCH_TIMEOUT=2
-[[ $rc -eq 1 ]] && grep -q 'REFUSED' <<<"$out" && grep -q '{task="image_verify"} 1' "$tmp/data/ops/textfile/intermission_job_image_verify.prom" 2>/dev/null \
+[[ $rc -eq 1 ]] && grep -q 'REFUSED' <<<"$out" && grep -q 'last_status{task="image_verify"} 1' "$tmp/data/ops/textfile/intermission_job_image_verify.prom" 2>/dev/null \
   && ok "REFUSED, then the time runs out in the cleanup: still a refusal" || bad "rc=$rc out: $out"
 rel "$(c 2 | cut -c1-7)" -- RECS_UP_TIMEOUT=5min
 [[ $rc -eq 1 && "$(called fetch)" -eq 0 ]] && ok "a bad time limit: refused before anything runs" || bad "rc=$rc out: $out"

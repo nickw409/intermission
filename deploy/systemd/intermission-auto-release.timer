@@ -1,0 +1,9 @@
+[Unit]
+Description=Look for a new Intermission version every 10 minutes
+
+[Timer]
+OnCalendar=*:0/10
+RandomizedDelaySec=1m
+
+[Install]
+WantedBy=timers.target
