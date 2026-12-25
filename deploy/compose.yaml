@@ -279,6 +279,25 @@ services:
     mem_limit: 128m
     pids_limit: 64
 
+  # The host firewall's status (deploy/firewall.sh, run as root, writes it on every apply and
+  # remove). Its own exporter and scrape job (host-firewall), reading only root's directory, so
+  # no file in the deploy user's data/ops/textfile can stand in for it: the firewall alerts
+  # match on the job. Docker creates the directory (root, 0755) if the firewall has not run yet.
+  firewall-exporter:
+    <<: *hardening
+    profiles: [monitoring]
+    image: prom/node-exporter:v1.13.1-distroless@sha256:eff07245bb583af003f21fb238cea72480a0df30856f0d75337d8ca7ded1f9af
+    user: "65532:65532"
+    command:
+      - --collector.disable-defaults
+      - --collector.textfile
+      - --collector.textfile.directory=/textfile
+    volumes:
+      - /run/intermission-firewall-metrics:/textfile:ro
+    networks: [metrics] # internal only, like node-exporter
+    mem_limit: 64m
+    pids_limit: 32
+
 volumes:
   # Shared by api and model only. Directory 0750 recs-model:recs; socket 0660.
   model-socket:

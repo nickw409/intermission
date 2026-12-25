@@ -4,8 +4,8 @@
 docker compose -f deploy/compose.yaml --profile monitoring up -d
 ```
 
-starts Prometheus (127.0.0.1:9090), Alertmanager (127.0.0.1:9093) and node-exporter (no
-published port). Grafana is separate, because alerting does not need it:
+starts Prometheus (127.0.0.1:9090), Alertmanager (127.0.0.1:9093), node-exporter and firewall-exporter (no
+published ports). Grafana is separate, because alerting does not need it:
 
 ```bash
 docker compose -f deploy/compose.yaml --profile monitoring --profile dashboards up -d
@@ -92,14 +92,23 @@ The steps below are what it does, for reference and for fixing a step by hand.
    sudo -u deploy -H docker compose -f deploy/compose.yaml --profile monitoring up -d
    sudo -u deploy -H docker compose -f deploy/compose.yaml --profile monitoring ps
    ```
-   Prometheus, Alertmanager and node-exporter should be `running`, and `ip -br link show
+   Prometheus, Alertmanager, node-exporter and firewall-exporter should be `running`, and `ip -br link show
    br-intm-alerts` should list the bridge. A Grafana started before it moved to the
    `dashboards` profile keeps running; remove it if you don't use it:
    ```bash
    sudo -u deploy -H docker compose -f deploy/compose.yaml --profile dashboards rm -sf grafana
    ```
    `release.sh` restarts only caddy, api and model: after a deploy that changes monitoring
-   files, run the `up -d` above again.
+   files, run the `up -d` above again, then recreate Prometheus. It reads its config and rules
+   only when it starts, and a checkout replaces those files, so a running one keeps the old
+   ones. Check that it has them:
+   ```bash
+   sudo -u deploy -H docker compose -f deploy/compose.yaml --profile monitoring up -d --force-recreate prometheus
+   curl -s http://127.0.0.1:9090/api/v1/targets | grep -o '"scrapePool":"[a-z-]*"\|"health":"[a-z]*"' | paste - -
+   curl -s http://127.0.0.1:9090/api/v1/rules | grep -o '"name":"Firewall[A-Za-z]*"' | sort -u
+   ```
+   Every job should show `"health":"up"`, `host-firewall` among them, and the second line
+   should list the five `Firewall*` alerts.
 7. **Check it** (the acceptance test):
    - Within 5 minutes Healthchecks shows the check as **up**.
    - Send a test alert. Your phone shows "Intermission firing: RunbookTest" within a minute,
@@ -168,7 +177,8 @@ monitoring volume is restored from somewhere else.
 | Target | What | Alerts |
 | --- | --- | --- |
 | `api:8081/metrics` (internal network) | requests by route and status, latency histogram per route, Go runtime and process memory | `SiteDown`, `High5xxRate`, `RecommendP99High` |
-| `node-exporter:9100` (internal `metrics` network) | the data filesystem (only `data/` is mounted); `data/ops/textfile/*.prom` from the nightly jobs, the drill and `release.sh` | `DiskAbove85Percent`, `JobFailed`, `NightlyJobStale`, `RestoreDrillStale`, `RetrainRequired`, `RetrainRecommended`, `ImageVerifyRefused` |
+| `node-exporter:9100` (internal `metrics` network) | the data filesystem (only `data/` is mounted); `data/ops/textfile/*.prom` from the nightly jobs, the drill and `release.sh` (any `intermission_firewall_*` series there is dropped) | `DiskAbove85Percent`, `JobFailed`, `NightlyJobStale`, `RestoreDrillStale`, `RetrainRequired`, `RetrainRecommended`, `ImageVerifyRefused` |
+| `firewall-exporter:9100`, job `host-firewall` (internal `metrics` network) | the host firewall's status, `/run/intermission-firewall-metrics/*.prom`, written by root's `intermission-firewall` (nothing else is mounted) | `FirewallNotLoaded`, `FirewallApplyFailed`, `FirewallRepaired`, `FirewallStatusStale`, `FirewallStatusMissing` (`firewall.md`, "Watching it") |
 
 Rules: `deploy/alerts/intermission.yml`, checked in CI with `promtool check rules` and
 unit-tested with `promtool test rules deploy/tests/alerts.test.yml`. Firing alerts show at

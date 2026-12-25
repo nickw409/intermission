@@ -11,7 +11,9 @@ Runs `docker compose config --format json` for each stack variant and checks:
     no-new-privileges, runs as a numeric non-root user, has a memory limit and rotated logs;
     nothing is privileged or shares host namespaces; the Docker socket is never mounted;
     recs-model has no network; read-only mounts stay read-only; node-exporter is on internal
-    networks only and never mounts the host root.
+    networks only and never mounts the host root; the host firewall's status has its own
+    exporter (firewall-exporter), which mounts only the directory deploy/firewall.sh writes,
+    read-only, and which Prometheus scrapes as its own job (deploy/monitoring/prometheus.yml).
   * dev overlay: its own project name (intermission-dev), no published port and no writable
     data path shared with production.
 
@@ -20,10 +22,31 @@ Usage: deploy/tests/check_compose.py   (uses deploy/.env.example; needs docker c
 import ipaddress
 import json
 import os
+import re
 import subprocess
 import sys
 
 DEPLOY = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+# Where deploy/firewall.sh (run as root) writes its status, and the only host path the
+# firewall exporter may mount in production. A literal here, checked against firewall.sh, so a
+# change to either one fails this gate instead of moving the mount (to /run itself, say).
+FIREWALL_METRICS_DIR = "/run/intermission-firewall-metrics"
+# Host paths no monitoring exporter may mount: the root, and the directories that hold the
+# Docker socket (a read-only bind still lets a process connect to a socket).
+FORBIDDEN_SOURCES = {"/", "/run", "/var/run", "/var", "/run/docker.sock", "/var/run/docker.sock"}
+
+
+def firewall_metrics_dir_in_script():
+    with open(os.path.join(DEPLOY, "firewall.sh")) as f:
+        for line in f:
+            m = re.match(r'^METRICS_DIR="\$\{RECS_FW_METRICS_DIR:-(/[^}]+)\}"$', line.strip())
+            if m:
+                return m.group(1)
+    return None
+
+
 ENV_EXAMPLE = os.path.join(DEPLOY, ".env.example")
 
 VARIANTS = {
@@ -47,6 +70,7 @@ READ_ONLY_MOUNTS = {
     ("node-exporter", "/host"),
     ("node-exporter", "/host/data"),
     ("node-exporter", "/textfile"),
+    ("firewall-exporter", "/textfile"),
     ("alertmanager", "/etc/alertmanager/alertmanager.yml"),
     ("alertmanager", "/etc/alertmanager/secrets"),
 }
@@ -248,6 +272,30 @@ def check_alerting(variant, cfg):
     for name, svc in services.items():
         if name in ("alertmanager", "prometheus") and svc.get("hostname"):
             fail(variant, f"{name}: sets hostname {svc['hostname']!r} (it would reach ntfy.sh)")
+    # No other service may answer to the firewall exporter's name, or it would serve the
+    # firewall's status in its place.
+    for name, svc in services.items():
+        if name == "firewall-exporter":
+            continue
+        names = {svc.get("hostname"), svc.get("container_name")}
+        for net in (svc.get("networks") or {}).values():
+            names |= set((net or {}).get("aliases") or [])
+        if "firewall-exporter" in names:
+            fail(variant, f"{name}: answers to the name firewall-exporter")
+    # Prometheus takes series only from its scrapes: no receiver anything on backend (recs-api)
+    # could push to, no admin or lifecycle API. A new flag has to be added here on purpose.
+    prom = services.get("prometheus")
+    if prom:
+        # Ways to point the scrape target's name elsewhere, or pass flags the allowlist never sees.
+        for key in ("entrypoint", "extra_hosts", "links", "external_links"):
+            if prom.get(key):
+                fail(variant, f"prometheus: sets {key}")
+        allowed = {"--config.file=/etc/prometheus/prometheus.yml", "--storage.tsdb.path=/prometheus",
+                   "--storage.tsdb.retention.time=30d", "--web.listen-address=0.0.0.0:9090",
+                   "--web.external-url=http://prometheus:9090"}
+        extra = [c for c in prom.get("command") or [] if c not in allowed]
+        if extra:
+            fail(variant, f"prometheus: flags not on the allowlist: {extra}")
 
 
 def check_monitoring_networks(variant, cfg):
@@ -265,6 +313,63 @@ def check_monitoring_networks(variant, cfg):
     prom = services.get("prometheus") or {}
     if not set(prom.get("networks") or {}) & set(ne.get("networks") or {}):
         fail(variant, "prometheus shares no network with node-exporter")
+    check_firewall_exporter(variant, cfg)
+
+
+def check_firewall_exporter(variant, cfg):
+    """The firewall's status comes from its own exporter, which reads nothing but root's
+    status directory, so no file the deploy user writes (node-exporter's data/ops/textfile)
+    can stand in for it. The alerts match on its scrape job."""
+    services, networks = cfg["services"], cfg.get("networks") or {}
+    fe = services.get("firewall-exporter")
+    if not fe:
+        fail(variant, "no firewall-exporter service (the host firewall's status)")
+        return
+    for net in fe.get("networks") or {}:
+        if (networks.get(net) or {}).get("internal") is not True:
+            fail(variant, f"firewall-exporter joins non-internal network {net}")
+    vols = fe.get("volumes") or []
+    want = FIREWALL_METRICS_DIR
+    if variant == "dev":
+        # The desktop has no host firewall; dev must not read (or create) production's path.
+        if any(v.get("source") == want for v in vols):
+            fail(variant, f"firewall-exporter mounts production's {want} in dev")
+    elif [(v.get("source"), v.get("target"), bool(v.get("read_only"))) for v in vols] != [(want, "/textfile", True)]:
+        fail(variant, f"firewall-exporter must mount only {want} at /textfile, read-only; got {vols}")
+    if fe.get("command") != ["--collector.disable-defaults", "--collector.textfile",
+                             "--collector.textfile.directory=/textfile"]:
+        fail(variant, f"firewall-exporter command is {fe.get('command')}, want the textfile collector only")
+    for name in ("node-exporter", "firewall-exporter"):
+        for v in (services.get(name) or {}).get("volumes") or []:
+            if str(v.get("source", "")).rstrip("/") in FORBIDDEN_SOURCES or v.get("source") == "/":
+                fail(variant, f"{name} mounts {v.get('source')}")
+    for v in (services.get("node-exporter") or {}).get("volumes") or []:
+        if v.get("source") == want:
+            fail(variant, f"node-exporter mounts {want}: the firewall status must come from its own job")
+
+
+def check_firewall_scrape():
+    """prometheus.yml scrapes firewall-exporter as job host-firewall and drops any
+    intermission_firewall_* series from the node job (a forged file there)."""
+    with open(os.path.join(DEPLOY, "monitoring", "prometheus.yml")) as f:
+        text = f.read()
+    jobs = re.split(r"\n  - job_name: ", text)
+    by_name = {j.split("\n", 1)[0].strip(): j for j in jobs[1:]}
+    fw = by_name.get("host-firewall", "")
+    if '"firewall-exporter:9100"' not in fw:
+        errors.append("[prometheus] no job host-firewall scraping firewall-exporter:9100")
+    if "honor_labels" in text:
+        errors.append("[prometheus] honor_labels is set: a target could then claim job=\"host-firewall\"")
+    # No relabelling or static label may set job: only job_name does.
+    if re.search(r"target_label:\s*['\"]?job\b", text) or re.search(r"^\s+(-\s+)?job:", text, re.M) \
+            or re.search(r"labels:\s*\{[^}]*\bjob\s*:", text):
+        errors.append("[prometheus] a relabel or static label sets job: only job_name may")
+    node = by_name.get("node", "")
+    if not re.search(r"metric_relabel_configs:\s*\n\s*- source_labels: \[__name__\]\s*\n\s*regex: intermission_firewall_\.\*\s*\n\s*action: drop", node):
+        errors.append("[prometheus] the node job does not drop intermission_firewall_.* (metric_relabel_configs)")
+    if FIREWALL_METRICS_DIR != firewall_metrics_dir_in_script():
+        errors.append(f"[firewall.sh] METRICS_DIR default is {firewall_metrics_dir_in_script()}, "
+                      f"want {FIREWALL_METRICS_DIR} (the path compose mounts)")
 
 
 def main():
@@ -289,7 +394,8 @@ def main():
         if variant == "monitoring":
             # Alerting runs with `--profile monitoring`; Grafana (dashboards only, ~100 MB on a
             # 4 GB host) needs its own profile.
-            want = {"caddy", "api", "model", "prometheus", "node-exporter", "alertmanager"}
+            want = {"caddy", "api", "model", "prometheus", "node-exporter", "firewall-exporter",
+                    "alertmanager"}
             if set(services) != want:
                 fail(variant, f"services are {sorted(services)}, want {sorted(want)}")
         check_monitoring_networks(variant, cfg)
@@ -299,6 +405,7 @@ def main():
         print(f"checked {variant}: {len(services)} services: {', '.join(sorted(services))}")
 
     check_dev_isolated(configs["all-profiles"], configs["dev"])
+    check_firewall_scrape()
 
     if errors:
         print("\nFAIL", file=sys.stderr)
