@@ -13,10 +13,14 @@
 #   intermission_firewall_loaded                      1 if the table is loaded after the run
 #   intermission_firewall_last_apply_status           0 if the last apply succeeded, else 1
 #   intermission_firewall_last_run_timestamp_seconds  when apply or remove last ran
-# Alerts (deploy/alerts/intermission.yml): FirewallNotLoaded and FirewallStatusStale page (a
-# stale file means the 15-minute timer is not running), FirewallApplyFailed warns. The
-# directory is root's alone, so no other account can fake the status; writing it never fails
-# the command.
+#   intermission_firewall_last_repair_timestamp_seconds  when an apply last found the table
+#                                                     changed or gone with unchanged settings
+#                                                     and loaded it again (0: never)
+# Alerts (deploy/alerts/intermission.yml): FirewallNotLoaded, FirewallRepaired and
+# FirewallStatusStale page (a stale file means the 15-minute timer is not running),
+# FirewallApplyFailed warns. Only root can write the directory, and its own exporter serves it
+# as its own scrape job, so a status file anywhere else cannot stand in for it. Writing it never
+# fails the command.
 #
 # Why: the host shares a network whose router the owner does not administer, so the router
 # cannot isolate it. The host limits itself instead. A compromised container cannot reach the
@@ -67,6 +71,9 @@
 #                            /run/intermission-firewall-metrics). For tests only: compose.yaml
 #                            mounts the default path into node-exporter.
 set -Eeuo pipefail
+# Without this, bash turns -e off inside $(...): a failed step in render (which apply runs as
+# $(render)) would not stop it, and apply would load a ruleset with parts missing.
+shopt -s inherit_errexit
 
 TABLE=intermission_fw
 STATE="${RECS_FW_STATE:-/run/intermission-firewall.nft}"
@@ -298,9 +305,10 @@ render() {
 
 	local lan4=("${STATIC_LAN4[@]}") lan6=("${STATIC_LAN6[@]}") dns4=() dns6=() gw4=() gw6=()
 	local a extra=() rt dns uids
-	rt="$(routes)" # each its own step, so a failure stops the script
-	dns="$(resolvers)"
-	uids="$(ntp_uids)"
+	# Each its own step, so a failure stops render (|| exit: apply runs render in a subshell).
+	rt="$(routes)" || exit 1
+	dns="$(resolvers)" || exit 1
+	uids="$(ntp_uids)" || exit 1
 	while read -r a; do
 		[[ -z $a ]] && continue
 		if is_v6 "$a"; then lan6+=("$a"); else lan4+=("$a"); fi
@@ -373,7 +381,7 @@ live() { nft -s list table inet "$TABLE" 2>/dev/null || true; }
 # without writing anything if the directory is not a real, root-owned directory that only
 # root can write: it is never followed through a symlink.
 write_status() {
-	local apply="$1" loaded=0 f="$METRICS_DIR/intermission_firewall.prom" t now
+	local apply="$1" loaded=0 f="$METRICS_DIR/intermission_firewall.prom" t now repair
 	if command -v nft >/dev/null && nft list table inet "$TABLE" >/dev/null 2>&1; then loaded=1; fi
 	if [[ ! -e $METRICS_DIR && ! -L $METRICS_DIR ]]; then
 		mkdir -m 0755 -- "$METRICS_DIR" || return 1
@@ -385,6 +393,8 @@ write_status() {
 		apply="${apply:-0}"
 	fi
 	now="$(date +%s)" || return 1
+	repair="$(sed -n 's/^intermission_firewall_last_repair_timestamp_seconds \([0-9]*\)$/\1/p' "$f" 2>/dev/null || true)"
+	if ((REPAIRED)); then repair="$now"; fi
 	t="$(mktemp -- "$METRICS_DIR/.tmp.XXXXXX")" || return 1
 	if ! printf '%s\n' \
 		"# HELP intermission_firewall_loaded 1 if the host firewall's table was loaded after its last run." \
@@ -395,8 +405,11 @@ write_status() {
 		"intermission_firewall_last_apply_status $apply" \
 		"# HELP intermission_firewall_last_run_timestamp_seconds Unix time of the last apply or remove." \
 		"# TYPE intermission_firewall_last_run_timestamp_seconds gauge" \
-		"intermission_firewall_last_run_timestamp_seconds $now" >"$t" ||
-		! chmod 0644 -- "$t" || ! mv -f -- "$t" "$f"; then
+		"intermission_firewall_last_run_timestamp_seconds $now" \
+		"# HELP intermission_firewall_last_repair_timestamp_seconds Unix time an apply last restored a changed or missing table (0: never)." \
+		"# TYPE intermission_firewall_last_repair_timestamp_seconds gauge" \
+		"intermission_firewall_last_repair_timestamp_seconds ${repair:-0}" >"$t" ||
+		! chmod 0644 -- "$t" || ! mv -fT -- "$t" "$f"; then
 		rm -f -- "$t"
 		return 1
 	fi
@@ -406,6 +419,7 @@ write_status() {
 # setting dies inside render's command substitution, so only the exit status tells), then
 # exits with that status.
 APPLY_TMP=""
+REPAIRED=0
 status_on_exit() {
 	local rc=$?
 	trap - EXIT
@@ -429,10 +443,15 @@ cmd_apply() {
 	warnings
 	# Skip only if the ruleset is the same AND the live table is still exactly what was loaded,
 	# so a flushed chain or a deleted rule gets repaired. Skipping keeps the drop counters.
-	if [[ -f $STATE && -f $STATE.live ]] && cmp -s "$tmp" "$STATE" &&
-		[[ "$(live)" == "$(cat "$STATE.live")" ]]; then
-		echo "firewall: unchanged"
-		return 0
+	if [[ -f $STATE && -f $STATE.live ]] && cmp -s "$tmp" "$STATE"; then
+		if [[ "$(live)" == "$(cat "$STATE.live")" ]]; then
+			echo "firewall: unchanged"
+			return 0
+		fi
+		# Same ruleset, but the live table is not what was loaded: deleted, flushed or edited
+		# by something else since. Put it back and record it (alert FirewallRepaired).
+		REPAIRED=1
+		warn "table inet $TABLE was changed or removed since it was applied: restoring it"
 	fi
 	nft -f "$tmp"
 	install -m 0600 "$tmp" "$STATE"

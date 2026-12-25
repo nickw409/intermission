@@ -329,6 +329,19 @@ status() {
 	[[ $ts =~ ^[0-9]+$ ]] && ((now - ts >= 0 && now - ts < 60)) && ok "$3: timestamp fresh" ||
 		bad "$3: last_run_timestamp is '$ts', now $now"
 }
+# repaired WHAT: the last apply recorded a repair just now; not_repaired WHAT: the repair
+# timestamp is still REPAIR_TS (the value before the command).
+repair_ts() { metric intermission_firewall_last_repair_timestamp_seconds; }
+repaired() {
+	local ts now
+	ts="$(repair_ts)" now="$(date +%s)"
+	[[ $ts =~ ^[0-9]+$ ]] && ((ts > 0 && now - ts >= 0 && now - ts < 60)) && ok "$1: repair recorded" ||
+		bad "$1: last_repair_timestamp is '$ts', now $now"
+}
+not_repaired() {
+	[[ "$(repair_ts)" == "$REPAIR_TS" ]] && ok "$1: no repair recorded" ||
+		bad "$1: last_repair_timestamp moved from '$REPAIR_TS' to '$(repair_ts)'"
+}
 
 echo "== baseline: every target is reachable without the firewall"
 check_all baseline "$CASES"
@@ -342,6 +355,7 @@ echo "== apply"
 fw apply >"$tmp/out" 2>&1 && ok "exit 0" || { bad "apply failed: $(cat "$tmp/out")"; exit 1; }
 fw check && ok "check: loaded" || bad "check failed after apply"
 status 1 0 "apply"
+[[ "$(repair_ts)" == 0 ]] && ok "first apply: repair timestamp 0" || bad "first apply: last_repair_timestamp is '$(repair_ts)'"
 f="$RECS_FW_METRICS_DIR/intermission_firewall.prom"
 [[ "$(stat -c '%u %a' "$RECS_FW_METRICS_DIR")" == "0 755" ]] && ok "status dir root 0755" ||
 	bad "status dir is $(stat -c '%u %a' "$RECS_FW_METRICS_DIR")"
@@ -393,6 +407,7 @@ echo "== apply again: unchanged, counters kept"
 before="$(counter container_to_lan)"
 out="$(fw apply 2>&1)"
 grep -q unchanged <<<"$out" && ok "second apply is a no-op" || bad "second apply re-applied: $out"
+REPAIR_TS=0 not_repaired "unchanged apply"
 [[ "$(counter container_to_lan)" == "$before" ]] && ok "counters kept" || bad "counters reset"
 
 echo "== a tampered table is repaired"
@@ -401,6 +416,11 @@ rc=0; run_probe api tcp 192.168.77.1 80 || rc=$?
 ((rc == 0)) && ok "tampering opened the path (control)" || bad "flush did not open the path: rc=$rc"
 out="$(fw apply 2>&1)"
 grep -q applied <<<"$out" && ok "apply re-applied" || bad "apply after tampering: $out"
+repaired "flushed chain"
+nft delete table inet intermission_fw
+fw apply >/dev/null 2>&1
+repaired "deleted table"
+REPAIR_TS="$(repair_ts)"
 rc=0; run_probe api tcp 192.168.77.1 80 || rc=$?
 ((rc == 1)) && ok "api -> router:80 blocked again" || bad "api -> router:80 rc=$rc after repair"
 
@@ -415,10 +435,29 @@ for bad_env in 'RECS_FW_DNS=1.2.3.4;drop' 'RECS_FW_DNS=0.0.0.0/0' 'RECS_FW_EXTRA
 done
 [[ "$(nft -s list table inet intermission_fw)" == "$before" ]] && ok "table unchanged" || bad "table changed"
 status 1 1 "refused settings"
+# A setting refused inside a nested step (resolvers, not render itself) is recorded too.
+fw apply >/dev/null 2>&1
+RECS_FW_DNS='0.0.0.0/0' fw apply >/dev/null 2>&1 && bad "RECS_FW_DNS=0.0.0.0/0 accepted" || ok "RECS_FW_DNS=0.0.0.0/0 refused"
+status 1 1 "refused resolver"
+
+echo "== a failing route lookup stops apply (no ruleset without the routed LAN)"
+mkdir "$tmp/fakebin"
+printf '%s\n' '#!/bin/sh' \
+	'case " $* " in *" route show "*) echo "ip: stubbed failure" >&2; exit 1 ;; esac' \
+	"exec $(command -v ip) \"\$@\"" >"$tmp/fakebin/ip"
+chmod 0755 "$tmp/fakebin/ip"
+fw apply >/dev/null 2>&1
+before="$(nft -s list table inet intermission_fw)"
+RECS_FW_EXTRA_BLOCK="203.0.113.10/32" PATH="$tmp/fakebin:$PATH" fw apply >"$tmp/out" 2>&1 &&
+	bad "apply succeeded although ip route failed: $(cat "$tmp/out")" || ok "apply failed"
+grep -q 'route failed' "$tmp/out" && ok "said why" || bad "no reason given: $(cat "$tmp/out")"
+[[ "$(nft -s list table inet intermission_fw)" == "$before" ]] && ok "table unchanged" || bad "table changed"
+status 1 1 "failed route lookup"
 
 echo "== RECS_FW_EXTRA_BLOCK (e.g. the house's public IP)"
 RECS_FW_EXTRA_BLOCK="203.0.113.10/32" fw apply >/dev/null 2>&1
 status 1 0 "apply after a refused one"
+not_repaired "changed settings"
 rc=0; run_probe api tcp 203.0.113.10 443 || rc=$?
 ((rc == 1)) && ok "api -> 203.0.113.10:443 now blocked" || bad "api -> 203.0.113.10:443 rc=$rc"
 fw apply >/dev/null 2>&1
@@ -430,11 +469,13 @@ fw remove >/dev/null && ok "remove exit 0" || bad "remove failed"
 nft list table inet intermission_fw >/dev/null 2>&1 && bad "table still loaded" || ok "table gone"
 [[ ! -e $RECS_FW_STATE && ! -e $RECS_FW_STATE.live ]] && ok "state files gone" || bad "state files left"
 status 0 0 "remove"
+not_repaired "remove"
 fw check 2>/dev/null && bad "check passed without the table" || ok "check fails without the table"
 rc=0; run_probe api tcp 192.168.77.1 80 || rc=$?
 ((rc == 0)) && ok "api -> router:80 open again" || bad "api -> router:80 rc=$rc after remove"
 fw apply >/dev/null 2>&1 && ok "apply after remove" || bad "apply after remove failed"
 status 1 0 "apply after remove"
+not_repaired "apply after remove"
 
 echo "== status file: a bad directory is never written through, and never fails apply"
 mkdir "$tmp/elsewhere"

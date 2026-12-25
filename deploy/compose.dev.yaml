@@ -78,3 +78,9 @@ services:
     volumes:
       - ${RECS_DEV_DATA_DIR:-../data/dev}:/host/data:ro${NODE_EXPORTER_DATA_PROPAGATION-,rslave}
       - ${RECS_DEV_DATA_DIR:-../data/dev}/ops/textfile:/textfile:ro
+
+  # The desktop has no host firewall: read an empty dev directory, never production's /run path
+  # (FirewallStatusMissing fires in a dev monitoring stack; check_compose.py).
+  firewall-exporter:
+    volumes: !override
+      - ${RECS_DEV_DATA_DIR:-../data/dev}/ops/firewall-status:/textfile:ro

@@ -10,6 +10,9 @@
 #   intermission_firewall_loaded                          1 = table loaded      (deploy/firewall.sh)
 #   intermission_firewall_last_apply_status               0 = ok, 1 = failed    (deploy/firewall.sh)
 #   intermission_firewall_last_run_timestamp_seconds                            (deploy/firewall.sh)
+#   intermission_firewall_last_repair_timestamp_seconds                         (deploy/firewall.sh)
+#     the firewall's four come only from job "host-firewall" (its own exporter); the rules
+#     match on it, so a series of the same name from another job can never hide them
 #   node_filesystem_*                                     node-exporter
 # The public /healthz is also watched every 5 minutes by the external uptime monitor, which
 # catches the case where this whole host (and Prometheus with it) is down.
@@ -95,11 +98,13 @@ groups:
           runbook: deploy/runbooks/deploy.md
 
       # The host firewall (deploy/firewall.sh; status file in /run/intermission-firewall-metrics,
-      # written by every apply and remove). Not loaded: containers, the internet-facing recs-api
-      # included, can reach the LAN and the tailnet. Expected while it is lifted for a local build
-      # (deploy/runbooks/deploy.md); clears once it is applied again.
+      # written by every apply and remove, served by firewall-exporter as job host-firewall).
+      # min and absent over that job only: an extra series can raise these, never hide them.
+      # Not loaded: containers, the internet-facing recs-api included, can reach the LAN and the
+      # tailnet. Expected while it is lifted for a local build (deploy/runbooks/deploy.md);
+      # clears once it is applied again.
       - alert: FirewallNotLoaded
-        expr: max(intermission_firewall_loaded) == 0
+        expr: min(intermission_firewall_loaded{job="host-firewall"}) == 0
         labels: { severity: page }
         annotations:
           summary: 'The host firewall is not loaded: containers can reach the LAN and the tailnet'
@@ -108,27 +113,40 @@ groups:
       # The settings in /etc/default/intermission-firewall were refused (or nft failed); the
       # rules loaded before stay in place, but a new LAN prefix is not picked up.
       - alert: FirewallApplyFailed
-        expr: max(intermission_firewall_last_apply_status) != 0
+        expr: max(intermission_firewall_last_apply_status{job="host-firewall"}) != 0
         labels: { severity: warn }
         annotations:
           summary: 'The host firewall failed to apply on its last run (the rules loaded before stay in place)'
+          runbook: deploy/runbooks/firewall.md
+
+      # An apply found the table deleted, flushed or edited since it loaded it (settings
+      # unchanged) and put it back. Nothing in the stack does that: someone with root or the
+      # docker group did, or another tool flushed the ruleset (`systemctl restart nftables`).
+      # Pages for an hour after each repair, so a table removed over and over keeps paging.
+      - alert: FirewallRepaired
+        expr: |
+          time() - max(intermission_firewall_last_repair_timestamp_seconds{job="host-firewall"}) < 3600
+            and max(intermission_firewall_last_repair_timestamp_seconds{job="host-firewall"}) > 0
+        labels: { severity: page }
+        annotations:
+          summary: 'The host firewall table was changed or removed outside intermission-firewall, and the timer put it back'
           runbook: deploy/runbooks/firewall.md
 
       # The timer applies every 15 minutes, so 45 minutes means it has stopped (or was stopped by
       # hand, e.g. for a local build, and nothing has run since). A firewall removed some other
       # way than `intermission-firewall remove` then goes unnoticed until this fires.
       - alert: FirewallStatusStale
-        expr: time() - max(intermission_firewall_last_run_timestamp_seconds) > 45 * 60
+        expr: time() - min(intermission_firewall_last_run_timestamp_seconds{job="host-firewall"}) > 45 * 60
         labels: { severity: page }
         annotations:
           summary: 'The host firewall has not reported for 45 minutes: is intermission-firewall.timer stopped?'
           runbook: deploy/runbooks/firewall.md
 
       # No status at all: the installed /usr/local/sbin/intermission-firewall predates the status
-      # file, or node-exporter cannot read its directory. 15 minutes, so a restarted Prometheus
-      # that has not scraped yet stays quiet.
+      # file, or firewall-exporter is down or cannot read its directory. 15 minutes, so a
+      # restarted Prometheus that has not scraped yet stays quiet.
       - alert: FirewallStatusMissing
-        expr: absent(intermission_firewall_last_run_timestamp_seconds)
+        expr: absent(intermission_firewall_last_run_timestamp_seconds{job="host-firewall"})
         for: 15m
         labels: { severity: page }
         annotations:

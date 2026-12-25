@@ -27,6 +27,18 @@ scrape_configs:
   - job_name: node
     static_configs:
       - targets: ["node-exporter:9100"]
+    # The firewall's status comes only from job host-firewall: a forged file in the deploy
+    # user's data/ops/textfile must not add series the firewall alerts would read.
+    metric_relabel_configs:
+      - source_labels: [__name__]
+        regex: intermission_firewall_.*
+        action: drop
+
+  # The host firewall's status (deploy/firewall.sh writes it as root; firewall-exporter serves
+  # only that directory). The firewall alerts match on this job name.
+  - job_name: host-firewall
+    static_configs:
+      - targets: ["firewall-exporter:9100"]
 
   # recs-model listens only on its Unix socket (network_mode: none), which Prometheus cannot
   # scrape. Its metrics become visible once recs-model gains a metrics listener or recs-api
