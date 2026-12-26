@@ -41,6 +41,7 @@ route healthchecks alertname=Watchdog severity=page
 route ntfy-page alertname=SiteDown severity=page
 route ntfy-page alertname=ImageVerifyRefused severity=page
 route ntfy-warn alertname=JobFailed severity=warn task=backup
+route ntfy-warn alertname=ReleaseFailed severity=warn task=release
 route ntfy-info alertname=RetrainRecommended severity=info
 route ntfy-warn alertname=Something
 route ntfy-warn alertname=Something severity=critical

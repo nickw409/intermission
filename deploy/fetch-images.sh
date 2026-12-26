@@ -14,16 +14,19 @@
 #      and logged in Rekor,
 #   4. only when all five verify, tags each one intermission-<name>:<sha7> (what release.sh uses).
 #
-# Exit codes (nothing is tagged on any failure; the pulled GHCR references are removed again):
+# Exit codes (nothing is tagged on any failure; the pulled GHCR references are removed again, unless
+# release.sh's time limit stops this script first: they then stay, under their ghcr.io names, unused):
 #   0  all five verified and tagged
 #   1  error: no permission to reach the Docker daemon (not the deploy user), an unknown commit,
-#      a failed tag, or cosign's network (below) cannot be inspected or created, or exists with
+#      a full disk, a failed tag, or cosign's network (below) cannot be inspected or created, or exists with
 #      other settings. release.sh stops; a local build could not do better.
 #   2  not available: an image is not published (yet), the package is not public, or the
 #      registry cannot be reached. release.sh builds locally instead (deploy/build.sh), unless
 #      the host firewall is loaded: no build step could get out, so it stops (#183).
 #   3  REFUSED: an image is there but fails verification (unsigned, another signer or commit,
 #      tampered). A security event, not a missing build: release.sh stops.
+#   4  could not verify: Sigstore or the registry did not answer cosign (#207). Nothing is known
+#      about the image, so nothing is deployed or built; a later try can work (release.sh exit 75).
 # Cosign runs from a pinned image, so the host needs only Docker.
 #
 # Network: ghcr.io (and its blob host), plus the Sigstore public-good instance for verification
@@ -92,6 +95,21 @@ else
 fi
 
 pulled=()
+# cosign_unreachable STATUS TIMED_OUT OUTPUT: whether a failed cosign run says nothing about the image
+# because it could not reach a service. Strict: only a run past its time limit (TIMED_OUT 1), or
+# cosign's general error (exit 1; "no signatures" and "no matching signatures" have codes of their
+# own) or docker's (125: the cosign image could not be pulled) whose last line ends in a network error
+# of Go's net package. Anything else, and anything unknown, is a refusal. Someone in control of the
+# network can still pass a refusal off as an outage by blocking the check: nothing is deployed
+# either way, and ImageVerifyUnavailable fires if it lasts.
+cosign_unreachable() {
+  ! grep -qiE 'no (matching )?signatures' <<<"$3" || return 1
+  [[ "$2" != 1 ]] || return 0
+  [[ "$1" == 1 || "$1" == 125 ]] || return 1
+  grep -v '^[[:space:]]*$' <<<"$3" | grep -v "^See 'docker run --help'\|^Run 'docker run --help'" | tail -n 1 \
+    | grep -qE '(: (connection refused|network is unreachable|no route to host|connection timed out|no such host|server misbehaving|i/o timeout|TLS handshake timeout|context deadline exceeded|connection reset by peer)|\(Client\.Timeout exceeded while awaiting headers\))\.?$'
+}
+
 cleanup_pulled() {
   local ref
   for ref in "${pulled[@]}"; do docker image rm "$ref" >/dev/null 2>&1 || true; done
@@ -107,6 +125,9 @@ for name in "${IMAGES[@]}"; do
     # Not a registry problem: a local build could not reach Docker either, so stop (exit 1).
     if docker_denied "$pull_out"; then
       die "cannot reach the Docker daemon (permission denied): run this as the deploy user, or another member of the docker group"
+    fi
+    if grep -qi 'no space left on device' <<<"$pull_out"; then
+      die "the disk is full: could not pull $ref"
     fi
     log "no published image $ref (not published yet, the package is not public, or no network)"
     exit 2
@@ -126,7 +147,8 @@ for name in "${IMAGES[@]}"; do
   pulled+=("$digest_ref")
 
   log "verifying $digest_ref"
-  if ! out="$(docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges:true \
+  verify_rc=0 verify_from=$SECONDS verify_late=0
+  out="$(limit "${RECS_VERIFY_TIMEOUT:-300}" docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges:true \
       --network "$VERIFY_NETWORK" --dns 9.9.9.9 --dns 149.112.112.112 \
       --tmpfs /tmp:size=32m --env HOME=/tmp "$COSIGN_IMAGE" verify \
       --certificate-identity "$SIGNER_IDENTITY" \
@@ -135,9 +157,21 @@ for name in "${IMAGES[@]}"; do
       --certificate-github-workflow-ref refs/heads/main \
       --certificate-github-workflow-trigger push \
       --certificate-github-workflow-sha "$full" \
-      "$digest_ref" 2>&1)"; then
+      "$digest_ref" 2>&1)" || verify_rc=$?
+  # 137 alone could also be cosign running out of memory: then the clock decides.
+  if [[ $verify_rc -eq 124 ]] || [[ $verify_rc -eq 137 && $((SECONDS - verify_from)) -ge ${RECS_VERIFY_TIMEOUT:-300} ]]; then
+    verify_late=1
+  fi
+  if ((verify_rc)); then
     printf '%s\n' "$out" | tail -n 5 >&2
+    if cosign_unreachable "$verify_rc" "$verify_late" "$out"; then
+      log "could not verify $digest_ref: Sigstore or the registry did not answer (nothing is known about the image)"
+      cleanup_pulled
+      exit 4
+    fi
     log "REFUSED $digest_ref: no valid signature from the release workflow for commit $full"
+    # Before the cleanup: release.sh's time limit may stop this script during it (obtain_images).
+    [[ -z "${INTERMISSION_REFUSED_FILE:-}" ]] || echo refused > "$INTERMISSION_REFUSED_FILE" || true
     cleanup_pulled
     exit 3
   fi

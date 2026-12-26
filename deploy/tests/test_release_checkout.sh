@@ -18,6 +18,14 @@
 #   - a checkout that fails: B never starts, and TAG is not written
 #   - re-deploying the running commit leaves HEAD alone; RECS_RELEASE_CHECKOUT=off never moves it
 #   - untracked files in the checkout survive a deploy
+#   - an artifact the new recs-model refuses (3), no CURRENT (4), or a check that hangs: exit 1,
+#     nothing changed; only a refusal records artifact_check 1; a hung check's container is removed
+#   - automatic deploys: paused (auto-release.paused, next to the history) by a release that fails
+#     after the switch and, before the switch, by going back to an older version; not by a forward
+#     release, a re-check or a release refused before any change
+#   - Docker calls that hang after the switch (ps, logs) do not hold up the rollback; a hung
+#     monitoring `up` leaves the release in place
+#   - a `compose up` or a smoke test that hangs is stopped and rolled back, never left half-done
 #   - a release that succeeds refreshes a running monitoring profile (after caddy, api and model);
 #     one that fails, or with monitoring not running, does not; a failed refresh exits non-zero
 #     but keeps the release (no rollback) and records job status monitoring_reload
@@ -52,6 +60,10 @@ cat > "$tmp/seed/deploy/smoke.sh" <<'EOF'
 #!/usr/bin/env bash
 t="$(sed -n 's/^TAG=//p' "$RECS_ENV_FILE" | tail -n 1)"
 echo "smoke $t" >> "$STUB_LOG"
+[[ "${STUB_HANG:-}" != "smoke $t" ]] || sleep 8
+echo "mark $(cat "$STUB_REPO/../release.unfinished" 2>&1)" >> "$STUB_LOG"
+# STUB_KILL: release.sh dies here, as in a reboot (its pid is in the lock file).
+[[ "${STUB_KILL:-}" != "$t" ]] || kill -KILL "$(sed -n 's/.* pid \([0-9]*\) .*/\1/p' "$RECS_LOCK_FILE")"
 [[ "$t" != "${STUB_SMOKE_FAIL:-none}" ]] && exit 0
 # STUB_SMASH: a failing release that also left a change in a tracked file. STUB_PLANT: one that
 # left an untracked file where A has one (as Docker does with a missing bind-mount source).
@@ -97,26 +109,38 @@ cat > "$tmp/bin/docker" <<'EOF'
 tag() { sed -n 's/^TAG=//p' "$RECS_ENV_FILE" | tail -n 1; }
 echo "$*" >> "$STUB_LOG.docker"
 case "$1 ${2:-}" in
-  "image inspect") exit 0 ;;
+  "image inspect")
+    [[ "${STUB_HANG:-}" != "image ${3##*:}" ]] || sleep 8
+    [[ "${STUB_MISSING:-}" != "${3##*:}" ]] || exit 1
+    exit 0 ;;
+  "version "*) [[ "${STUB_HANG:-}" != version ]] || sleep 8; exit 0 ;;
   "inspect --format") echo "intermission-x:$(tag)"; exit 0 ;;
   "inspect --type") echo "running intermission intermission_monitoring=172.32.0.2 intermission_alerts=172.33.0.2"; exit 0 ;;
 esac
 [[ "$1" == compose ]] || exit 0
 a=" $* "
+# STUB_HANG: the call that hangs (help, check, "up TAG", "smoke TAG", "ps TAG", logs, monitoring).
+case "${STUB_HANG:-}|$a" in
+  "help|"*" model-check --help "* | "logs|"*" logs "* | "ps $(tag)|"*" ps -q "* | "monitoring|"*" --profile monitoring up "*) sleep 8 ;;
+esac
 case "$a" in
   *" ps "*" --services "*)
     [[ -n "${STUB_MON:-}" && "$a" == *" --profile monitoring "* ]] && printf '%s\n' prometheus alertmanager
     exit 0 ;;
   *" --profile monitoring ps -a -q "*) printf '%064x\n' "$(cat "$STUB_LOG.recreated" 2>/dev/null || echo 0)" ;;
   *" --profile monitoring up -d "*)
+    [[ -z "${STUB_KILL_MON:-}" ]] || kill -KILL "$(sed -n 's/.* pid \([0-9]*\) .*/\1/p' "$RECS_LOCK_FILE")"
     [[ -z "${STUB_MON_UP_FAIL:-}" ]] || exit 1
     [[ "$a" != *" --force-recreate "* ]] || echo $(( $(cat "$STUB_LOG.recreated" 2>/dev/null || echo 0) + 1 )) > "$STUB_LOG.recreated" ;;
-  *" up -d "*) echo "up $(tag) $(cat "$STUB_REPO/deploy/compose.yaml") head=$(git -C "$STUB_REPO" rev-parse --short=7 HEAD)" >> "$STUB_LOG" ;;
+  *" up -d "*) echo "up $(tag) $(cat "$STUB_REPO/deploy/compose.yaml") head=$(git -C "$STUB_REPO" rev-parse --short=7 HEAD)" >> "$STUB_LOG"
+    [[ "${STUB_HANG:-}" != "up $(tag)" ]] || sleep 8 ;;
   *" ps -q "*) echo "cid" ;;
   *" model-check --help "*) echo "usage: recs-model --check" ;;
   *" model-check "*)
     f=""; prev=""; for x in "$@"; do [[ "$prev" == -f ]] && f="$x"; prev="$x"; done
     echo "check $(cat "$f")" >> "$STUB_LOG"
+    [[ "${STUB_HANG:-}" != check ]] || sleep 8
+    [[ -z "${STUB_CHECK_RC:-}" ]] || exit "$STUB_CHECK_RC"
     printf 'version=v1\ngit_sha=%s\nmodels=knn\n' "$STUB_TRAINED_AT" ;;
 esac
 exit 0
@@ -139,7 +163,7 @@ chmod 755 "$tmp/bin/"* "$tmp/gitwrap/git"
 
 # host [HEAD]: a fresh clone at HEAD (default A), running A.
 host() {
-  rm -rf "$tmp/repo" "$tmp/data" "$tmp/history" "$tmp/log" "$tmp/log.docker"
+  rm -rf "$tmp/repo" "$tmp/data" "$tmp/history" "$tmp/log" "$tmp/log.docker" "$tmp/auto-release.paused" "$tmp/release.unfinished"
   g clone -q "$tmp/origin.git" "$tmp/repo"
   git -C "$tmp/repo" checkout -q "${1:-$A}" 2>/dev/null || git -C "$tmp/repo" reset -q --hard "${1:-$A}"
   mkdir -p "$tmp/data"/{db,exports,posters,reports,artifacts}
@@ -157,6 +181,7 @@ rel() {
     RECS_HISTORY_FILE="$tmp/history" "${envs[@]}" "$tmp/repo/deploy/release.sh" "${args[@]}" 2>&1)"
   rc=$?
 }
+unfinished="$tmp/release.unfinished"
 head_() { git -C "$tmp/repo" rev-parse HEAD; }
 # no_docker: release.sh made no docker call but the access probe (docker version).
 no_docker() { ! grep -qv '^version ' "$tmp/log.docker"; }
@@ -397,7 +422,11 @@ host
 rel "$B" -- STUB_MON=1 STUB_SMOKE_FAIL="$b"
 [[ $rc -ne 0 ]] && ! grep -q -- '--profile monitoring up' "$tmp/log.docker" && ok "failed release: not refreshed" || bad "rc=$rc docker: $(cat "$tmp/log.docker")"
 host
+rel "$B" -- STUB_MON=1 STUB_KILL_MON=1
+[[ $rc -ne 0 && -e "$unfinished" ]] && ok "killed during the refresh: marked unfinished" || bad "rc=$rc $(cat "$unfinished" 2>/dev/null)"
+host
 rel "$B" -- STUB_MON=1 STUB_MON_UP_FAIL=1
+[[ ! -e "$unfinished" ]] && ok "refresh failed: the release itself is finished" || bad "still marked"
 [[ $rc -ne 0 ]] && ok "refresh failed: exit non-zero" || bad "exit 0: $out"
 [[ "$(head_)" == "$B" && "$(tag_)" == "$b" ]] && ok "the release stays (no rollback)" || bad "head=$(head_) TAG=$(tag_)"
 grep -q "^$b " "$tmp/history" && ok "recorded in the history" || bad "history: $(cat "$tmp/history" 2>/dev/null)"
@@ -408,6 +437,103 @@ host
 rel "$B" -- STUB_MON=1
 grep -q 'intermission_job_last_status{task="monitoring_reload"} 0' "$tmp/data/ops/textfile/intermission_job_monitoring_reload.prom" 2>/dev/null &&
   ok "job status monitoring_reload 0 after a good refresh" || bad "no monitoring_reload 0"
+
+echo "== the artifact check stops the release: exit 1, nothing changed"
+prom="$tmp/data/ops/textfile/intermission_job_artifact_check.prom"
+for how in 3 4 help check; do
+  host
+  if [[ $how == help || $how == check ]]; then rel "$B" -- STUB_HANG="$how" RECS_CHECK_TIMEOUT=3
+  else rel "$B" -- STUB_CHECK_RC="$how"; fi
+  [[ $rc -eq 1 ]] && ok "$how: exit 1" || bad "$how: exit $rc: $out"
+  [[ "$(head_)" == "$A" && "$(tag_)" == "$a" ]] && ! grep -q '^up ' "$tmp/log" && ok "$how: nothing changed" || bad "$how: head=$(head_) TAG=$(tag_) log: $(cat "$tmp/log")"
+  if [[ $how == 3 ]]; then
+    grep -q 'last_status{task="artifact_check"} 1' "$prom" 2>/dev/null && ok "3: artifact_check 1 recorded" || bad "3: no artifact_check 1"
+  else
+    [[ ! -e "$prom" ]] && ok "$how: no artifact_check recorded" || bad "$how: $(cat "$prom")"
+  fi
+  [[ $how == help || $how == check ]] || continue
+  name="$(sed -n 's/.* --name \([^ ]*\) model-check\( --help\)\{0,1\}$/\1/p' "$tmp/log.docker" | tail -n 1)"
+  [[ -n "$name" ]] && grep -qx "rm -f $name" "$tmp/log.docker" && ok "$how hangs: its container is removed" || bad "docker: $(cat "$tmp/log.docker")"
+done
+
+echo "== a step that hangs after the switch is stopped and rolled back"
+for how in up smoke; do
+  host
+  rel "$B" -- STUB_HANG="$how $b" RECS_UP_TIMEOUT=2 RECS_SMOKE_TIMEOUT=2
+  [[ $rc -eq 1 && "$(head_)" == "$A" && "$(tag_)" == "$a" ]] && ok "$how: back at A, exit 1" || bad "$how: rc=$rc head=$(head_) TAG=$(tag_): $out"
+  grep -q "rolled back to $a" <<<"$out" && ok "$how: rollback logged" || bad "$how: out: $out"
+done
+host
+rel "$B" -- STUB_HANG="ps $b" RECS_QUICK_TIMEOUT=2
+[[ $rc -eq 1 && "$(head_)" == "$A" && "$(tag_)" == "$a" ]] && ok "docker ps hangs: back at A" || bad "ps: rc=$rc TAG=$(tag_): $out"
+host
+s=$SECONDS
+rel "$B" -- STUB_HANG=logs STUB_SMOKE_FAIL="$b" RECS_QUICK_TIMEOUT=2
+[[ $rc -eq 1 && "$(tag_)" == "$a" && $((SECONDS - s)) -lt 8 ]] && ok "docker logs hangs: does not hold up the rollback" || bad "logs: rc=$rc TAG=$(tag_) $((SECONDS - s)) s: $out"
+host
+rel "$B" -- STUB_HANG="image $a" STUB_SMOKE_FAIL="$b" RECS_QUICK_TIMEOUT=2
+[[ $rc -eq 1 && "$(head_)" == "$A" && "$(tag_)" == "$a" ]] && ok "docker image inspect hangs: rolled back anyway" || bad "image: rc=$rc TAG=$(tag_): $out"
+host
+rel "$B" -- STUB_MISSING="$a" STUB_SMOKE_FAIL="$b"
+[[ $rc -eq 1 && "$(tag_)" == "$b" ]] && grep -q 'no automatic rollback' <<<"$out" && ok "previous images missing: no rollback" || bad "missing: rc=$rc TAG=$(tag_): $out"
+host
+s=$SECONDS
+rel "$B" -- STUB_HANG=version RECS_QUICK_TIMEOUT=2
+[[ $((SECONDS - s)) -lt 8 ]] && ok "the first docker call is limited too" || bad "version: $((SECONDS - s)) s: $out"
+host
+rel "$B" -- STUB_MON=1 STUB_HANG=monitoring RECS_UP_TIMEOUT=2
+[[ $rc -eq 1 && "$(tag_)" == "$b" ]] && grep -q 'monitoring up -d failed' <<<"$out" && ok "monitoring up hangs: stopped, the release stays" || bad "monitoring: rc=$rc TAG=$(tag_): $out"
+
+echo "== automatic deploys are paused by a failure after the switch and by going back"
+paused="$tmp/auto-release.paused"
+host
+rel "$B"
+[[ $rc -eq 0 && ! -e "$paused" ]] && ok "forward: not paused" || bad "rc=$rc $(cat "$paused" 2>/dev/null)"
+rel "$B"
+[[ $rc -eq 0 && ! -e "$paused" ]] && ok "re-check: not paused" || bad "rc=$rc $(cat "$paused" 2>/dev/null)"
+rel "$A" -- STUB_CHECK_RC=3
+[[ $rc -eq 1 && ! -e "$paused" ]] && ok "refused before any change: not paused" || bad "rc=$rc $(cat "$paused" 2>/dev/null)"
+rel "$A"
+[[ $rc -eq 0 && "$(tag_)" == "$a" ]] && grep -q "$a was deployed by hand over $b" "$paused" && ok "back to A: paused, says why" || bad "rc=$rc $(cat "$paused" 2>/dev/null): $out"
+host
+rel "$B" -- STUB_SMOKE_FAIL="$b"
+[[ $rc -eq 1 ]] && grep -q "release $b failed" "$paused" && ok "failed and rolled back: paused" || bad "rc=$rc $(cat "$paused" 2>/dev/null)"
+rel "$B" -- STUB_KILL="$a" STUB_SMOKE_FAIL="$b"
+[[ $rc -ne 0 && -e "$unfinished" ]] && grep -q "release $b failed" "$paused" && ok "killed during the rollback: already paused, and marked unfinished" || bad "rc=$rc $(cat "$paused" 2>/dev/null)"
+host; echo "by hand" > "$paused"
+rel "$B"
+[[ $rc -eq 0 && "$(cat "$paused")" == "by hand" ]] && ok "a successful release keeps the owner's pause" || bad "rc=$rc $(cat "$paused" 2>/dev/null)"
+host; echo "by hand" > "$paused"
+rel "$B" -- INTERMISSION_AUTO_RELEASE=1
+[[ $rc -eq 75 && "$(tag_)" == "$a" && ! -e "$unfinished" ]] && ok "paused during an automatic run: stops before the switch" || bad "rc=$rc TAG=$(tag_): $out"
+
+echo "== a release that dies half-way leaves its mark; a version that passes the smoke test clears it"
+host
+rel "$B"
+grep -q "^mark .*release $b over $a" "$tmp/log" && [[ ! -e "$unfinished" ]] && ok "marked during the release, cleared after it" || bad "log: $(cat "$tmp/log") $(cat "$unfinished" 2>/dev/null)"
+host
+rel "$B" -- STUB_KILL="$b"
+[[ $rc -ne 0 && "$(tag_)" == "$b" ]] && grep -q "release $b over $a" "$unfinished" && ok "killed before the smoke test ended: TAG is new, but marked" || bad "rc=$rc TAG=$(tag_) $(cat "$unfinished" 2>/dev/null)"
+rel "$B"
+[[ $rc -eq 0 && ! -e "$unfinished" ]] && ok "re-checked by hand: cleared" || bad "rc=$rc $(cat "$unfinished" 2>/dev/null)"
+host
+rel "$B" -- STUB_SMOKE_FAIL="$b"
+[[ $rc -eq 1 && ! -e "$unfinished" ]] && ok "rolled back: cleared" || bad "rc=$rc $(cat "$unfinished" 2>/dev/null)"
+host
+rel --no-rollback "$B" -- STUB_SMOKE_FAIL="$b"
+[[ $rc -eq 1 && -e "$unfinished" ]] && ok "failed and not rolled back: stays" || bad "rc=$rc"
+host; mkdir "$paused"
+rel "$B" -- STUB_SMOKE_FAIL="$b"
+[[ $rc -eq 1 && "$(tag_)" == "$a" && -e "$unfinished" ]] && ok "rolled back but could not pause: stays" || bad "rc=$rc TAG=$(tag_)"
+rmdir "$paused"
+host; mkdir "$unfinished"
+rel "$B"
+[[ $rc -eq 1 && "$(tag_)" == "$a" ]] && ! grep -q '^up ' "$tmp/log" && ok "cannot be marked: nothing deployed" || bad "rc=$rc TAG=$(tag_)"
+rmdir "$unfinished"
+host "$B"; sed -i "s/^TAG=.*/TAG=$b/" "$tmp/env"; mkdir "$paused"
+rel "$A"
+[[ $rc -eq 1 && "$(tag_)" == "$b" ]] && ! grep -q '^up ' "$tmp/log" && ok "cannot pause: does not go back" || bad "rc=$rc TAG=$(tag_)"
+rmdir "$paused"
 
 echo "== untracked files survive"
 host

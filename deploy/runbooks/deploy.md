@@ -64,9 +64,9 @@ local-build fallback. It stops, deploying nothing:
   running host: set `TAG` to the SHA the error names),
 - if the commit's images are not in the registry, or fail verification.
 
-Images already loaded on the host under that SHA (from an earlier release, a named-SHA local build
-or a `docker load`) are used as they are, without re-verification: only the docker group, which is
-root-equivalent, can load them.
+It fetches and verifies the images every time, also when the host already has a set under that SHA
+(a named-SHA local build, a `docker load`): the tags then name the verified images. Layers already
+here are not downloaded again.
 
 With a SHA it does no CI check (make sure CI is green for it), and the local-build fallback
 applies when nothing is published (not while the host firewall is loaded: "Local builds under the
@@ -124,6 +124,33 @@ If a step after the check fails it prints the last 50 log lines and **rolls back
 previous `TAG`, with its files (pass `--no-rollback` to keep the failed version up for debugging). Exit code is
 non-zero either way. Re-running the same SHA is safe: it just re-checks it.
 
+Exit codes:
+
+| `release.sh` exit | Meaning | What to do |
+|---|---|---|
+| 0 | Deployed, or the running SHA re-checked | Nothing |
+| 75 | Probably temporary, nothing changed: another operation holds the lock, fetching the images took too long, or Sigstore did not answer. With no SHA also: GitHub or the registry could not be reached (with a SHA, a commit or image set it cannot get is exit 1) | Run it again later; if it keeps happening, read the log |
+| anything else (normally 1) | Refused before any change; or failed after it (the log says whether it rolled back); or deployed, but monitoring was not refreshed | Read the log |
+
+Steps that could hang have time limits, in seconds. Past its limit a step is stopped and counts as
+failed, so after the switch it rolls back. To change one, set the variable in the environment
+(`deploy/.env` is not read for these):
+
+| Step | Limit | Variable |
+|---|---|---|
+| Fetching and verifying the images (exit 75, no local build) | 1800 | `RECS_FETCH_TIMEOUT` |
+| Verifying one image's signature, within the fetch (exit 75) | 300 | `RECS_VERIFY_TIMEOUT` |
+| Each run of the artifact check (normally about 2 s) | 120 | `RECS_CHECK_TIMEOUT` |
+| `docker compose up` of caddy, api and model | 300 | `RECS_UP_TIMEOUT` |
+| `/healthz` answering through Caddy | 120 | none |
+| `smoke.sh` | 180 | `RECS_SMOKE_TIMEOUT` |
+| Each of the two monitoring `up`s (a failure leaves the release in place) | 600 | `RECS_UP_TIMEOUT` |
+| Monitoring running the commit's rules | 180 | `RECS_MONITORING_WAIT` |
+| `git fetch`, and each short Docker call (`ps`, `inspect`, `logs`, `rm`) | 120 | `RECS_QUICK_TIMEOUT` |
+
+Don't wrap `release.sh` itself in `timeout`: killed after the switch, it cannot roll back. A local
+build (`build.sh`) has no limit.
+
 Database migrations run automatically when recs-api starts and must work with both the old
 and new recs-api (add columns, never rename or drop in the same release; spec "Build and
 deploy"). recs-api takes its own backup before migrating.
@@ -152,24 +179,25 @@ handled by kind:
 
 | `fetch-images.sh` exit | Meaning | `release.sh` |
 |---|---|---|
-| 1, error | No permission to reach the Docker daemon (not the deploy user, or not in the `docker` group), an unknown commit, or another unexpected failure | **Stops**, no local build |
+| 1, error | No permission to reach the Docker daemon (not the deploy user, or not in the `docker` group), a full disk, an unknown commit, or another unexpected failure | **Stops**, no local build |
 | 2, not available | Not published (yet), a package not public, the pull output had no single digest, or no network | Builds locally with `build.sh`; with the host firewall loaded, **stops** instead (below) |
 | 3, **REFUSED** | Published images that fail verification: unsigned, another signer or commit, tampered | **Stops** before any change, writes `image_verify` status 1, which fires **ImageVerifyRefused** (`page`) |
+| 4, could not verify | Sigstore or the registry did not answer cosign, so nothing is known about the images | **Stops** before any change with exit 75, no local build; run it again later. **ImageVerifyUnavailable** after an hour |
 
 After an ImageVerifyRefused alert:
 
 1. Run `deploy/fetch-images.sh <sha>` by hand; it prints cosign's error.
-2. If the error is a network failure reaching `tuf-repo-cdn.sigstore.dev` or `rekor.sigstore.dev`
-   (a Sigstore outage, not tampering), wait and re-run `release.sh <sha>`. If it fails at once
-   with a DNS timeout instead, cosign is probably being blocked by the host firewall: see
-   "cosign's network" below.
+2. A network failure reaching Sigstore is normally exit 4, not a refusal. If the error is one that
+   was not recognised (Sigstore answering 5xx, for example), wait and re-run `release.sh <sha>`.
 3. Otherwise treat it as a possible compromise of the registry or of CI. Do not deploy that
    commit, do not build it locally to "get around" the check, and look at the `release` run for
    that commit (its job summary lists the index digests it signed) against what GHCR serves.
-4. A release that verifies its images clears the alert.
+4. A release that verifies its images clears the alert: finish with `deploy/release.sh` without a
+   SHA, which always verifies. `fetch-images.sh` by hand does not clear it, and neither does
+   `release.sh <sha>` when the images are already loaded.
 
-Images already loaded on the host (`intermission-<name>:<sha>` exists) are deployed without
-re-verification: only the docker group, which is root-equivalent, can load them.
+With a SHA, images already loaded on the host (`intermission-<name>:<sha>` exists) are deployed
+without re-verification (with no SHA they are verified again): only the docker group, which is root-equivalent, can load them.
 
 Outbound connections for this: `ghcr.io` and its blob host `pkg-containers.githubusercontent.com`,
 `tuf-repo-cdn.sigstore.dev` (Sigstore trust root) and `rekor.sigstore.dev` (transparency log).
@@ -179,6 +207,12 @@ firewall lets out on TCP 443 and DNS to public addresses only (`firewall.md`), r
 Quad9 like recs-api. The `build.sh` fallback needs more: Docker Hub and `gcr.io` for the base
 images, `snapshot.ubuntu.com` and the Ubuntu archive (plain HTTP), and the npm and Go module
 proxies. Its build steps run on Docker's default bridge, which the host firewall does not let out.
+
+After an ImageVerifyUnavailable alert (no answer for an hour, exit 4): nothing was deployed. Run
+`deploy/fetch-images.sh <sha>` by hand to see the error. If Sigstore's status page shows no outage,
+the host firewall may be blocking cosign ("cosign's network" below). If neither explains it, treat it
+like a refusal: someone who controls the network can block the check to hide a bad image. Finish with
+`deploy/release.sh` without a SHA: a check that gets an answer clears the alert.
 
 ### Local builds under the host firewall
 
@@ -381,6 +415,119 @@ next artifact trained by the new image. Rollback in the other direction does not
 recs-model refuses a format 3 `knn/item_knn.bin` ("unsupported format version"). Once a format 3
 artifact is `CURRENT`, rolling the code back to a pre-format-3 SHA also needs `CURRENT` pointed
 at an older artifact (keep the previous artifact until the new one has been live for a while).
+
+## Automatic deploys
+
+`intermission-auto-release.timer` runs `deploy/auto-release.sh` every 10 minutes as the deploy
+user. If the newest green commit on `main` is newer than the running version, it runs
+`deploy/release.sh` with no SHA. **With the timer on, merging to `main` deploys**, urgent fixes and
+Dependabot security updates included.
+
+| What happens | Result |
+|---|---|
+| Deployed, or nothing newer | Job status `release` 0 |
+| Temporary failure (`release.sh` exit 75) | Tried again at the next tick; `AutoReleaseStale` after 6 hours without a success |
+| Any other failure | Automatic deploys pause; `ReleaseFailed` |
+
+### Paused
+
+While `deploy/auto-release.paused` exists the timer deploys nothing. The file holds the reason. It
+is written:
+
+- by an automatic deploy that fails,
+- when a release died half-way, automatic or by hand (a reboot, a lost SSH session). `release.sh`
+  leaves `deploy/release.unfinished` behind then, and the next tick pauses,
+- by any `release.sh`, also by hand, that fails after the switch,
+- by `release.sh <sha>` going back to an older version: otherwise the next tick would deploy the
+  newer one again.
+
+To go on:
+
+```bash
+sudo -u deploy cat deploy/auto-release.paused                # why (the last line is the newest)
+journalctl -u intermission-auto-release.service -n 200       # what the automatic run did
+deploy/release.sh --list; sudo -u deploy grep ^TAG= deploy/.env   # what runs now
+# Fix the cause. After "did not finish", run deploy/release.sh <running sha>: it checks the site and
+# clears the mark. Until a release has passed its smoke test, the next tick pauses again.
+sudo -u deploy rm deploy/auto-release.paused
+```
+
+If that release stops with "the checkout has local changes" and nobody edited it, the last one died
+while git was replacing files. As the deploy user (`sudo -u deploy -H bash`), in the repo root:
+
+```bash
+git status                       # files of another version; anything you want to keep?
+rm -f .git/index.lock            # only if no git is running (pgrep git)
+git checkout --force HEAD        # put the tracked files back
+```
+
+Files the new version adds may be left behind untracked, and a later release then refuses and
+names them: move those away. Then run `deploy/release.sh <running sha>` again.
+
+The next tick then deploys the newest green commit, so after a rollback merge the fix to `main`
+first. To pause by hand: `echo "reason" | sudo -u deploy tee -a deploy/auto-release.paused`. A
+run that is still fetching images stops before the switch; one past it finishes
+(`systemctl is-active intermission-auto-release.service`: wait for "inactive"). Scripts never delete
+the file. `AutoReleaseStale` reminds you after 6 hours.
+
+### Turn it on or off (owner)
+
+Before turning it on: the GitHub settings under "What the host trusts" below hold; alerts reach your phone (`monitoring.md`, "Alert delivery"), the version
+running was deployed by `release.sh`, and that version contains `deploy/auto-release.sh`. From the
+admin account, in the repo root:
+
+```bash
+repo="$(pwd)"; user=deploy
+for u in intermission-auto-release.service intermission-auto-release.timer; do
+  sed -e "s|@REPO@|$repo|g" -e "s|@USER@|$user|g" "deploy/systemd/$u" | sudo tee "/etc/systemd/system/$u" >/dev/null
+done
+sudo systemctl daemon-reload
+sudo systemctl start intermission-auto-release.service      # one run now; it may deploy
+journalctl -u intermission-auto-release.service -n 50
+sudo systemctl enable --now intermission-auto-release.timer
+```
+
+To turn it off for good, also remove its status, or `AutoReleaseStale` fires:
+
+```bash
+sudo systemctl disable --now intermission-auto-release.timer
+sudo -u deploy rm -f <data dir>/ops/textfile/intermission_job_release.prom
+```
+
+Don't stop `intermission-auto-release.service` while it is deploying: it cannot roll back then.
+After a rollback to a version without `deploy/auto-release.sh` the service fails at every tick and
+deploys nothing until a newer version is deployed by hand.
+
+### What the host trusts, and where it connects
+
+- **Whoever can get a commit onto `main` can run code as root on this host**, with no person in
+  between: the commit brings its images, `compose.yaml`, `smoke.sh` and the next `auto-release.sh`.
+  Signatures do not help against that, because CI signs what is on `main`. So before the timer is on,
+  check on GitHub that `main` is protected with required checks and no bypass, that every account
+  with write access uses strong two-factor login, and that few tokens can write to the repo or its
+  packages.
+- The timer runs as the `deploy` user, which exists only for this. It is in the `docker` group,
+  which is root-equivalent, so it gets nothing else.
+- The host holds **no GitHub credentials**: the repo, the Actions API and the image packages are
+  public. Never add a token to `deploy/.env`.
+- Never register a self-hosted Actions runner on this host: the repo is public, so a fork's pull
+  request could run code here.
+
+Outbound allowlist. It is documented, not enforced for the host itself (owner decision,
+2026-12-25: these services change their addresses). The host firewall does limit what containers
+can reach (`firewall.md`).
+
+| Host | Why |
+|---|---|
+| `github.com`, `api.github.com` | `git fetch`, CI status |
+| `ghcr.io`, `pkg-containers.githubusercontent.com` | Images and signatures, the cosign image |
+| `tuf-repo-cdn.sigstore.dev`, `rekor.sigstore.dev` | Signature checks |
+| `api.themoviedb.org`, `image.tmdb.org` | recs-api: movie details and posters |
+| `ntfy.sh`, `hc-ping.com` | Alerts and the heartbeat |
+| `9.9.9.9`, `149.112.112.112` | DNS for recs-api and cosign (Quad9) |
+
+On top of that come the system's own: OS updates, time sync, Tailscale, and Docker Hub for the
+monitoring images when their pinned version changes.
 
 ## First-time setup (once per machine)
 
